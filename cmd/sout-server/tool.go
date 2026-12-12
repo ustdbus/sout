@@ -1404,7 +1404,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 	inbounds, _ := conf["inbounds"].([]any)
 	tuicTag := ""
 	hy2Tag := ""
-	tuicZeroRTT := true
+	var tuicZeroRTT *bool
 	for _, raw := range inbounds {
 		ib, ok := raw.(map[string]any)
 		if !ok {
@@ -1417,7 +1417,8 @@ func toolSingboxApplyTuicHy2(args []string) {
 		if t == "tuic" && tuicTag == "" {
 			tuicTag = tg
 			if zr, ok := ib["zero_rtt_handshake"].(bool); ok {
-				tuicZeroRTT = zr
+				v := zr
+				tuicZeroRTT = &v
 			}
 			if lp > 0 && tuicP <= 0 {
 				tuicP = int(lp)
@@ -1470,7 +1471,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 		cleaned = append(cleaned, ib)
 	}
 
-	cleaned = append(cleaned, map[string]any{
+	tuicInbound := map[string]any{
 		"type":        "tuic",
 		"tag":         tuicTag,
 		"listen":      "::",
@@ -1483,7 +1484,6 @@ func toolSingboxApplyTuicHy2(args []string) {
 			},
 		},
 		"congestion_control": cc,
-		"zero_rtt_handshake": tuicZeroRTT,
 		"tls": map[string]any{
 			"enabled":          true,
 			"server_name":      certDom,
@@ -1491,7 +1491,11 @@ func toolSingboxApplyTuicHy2(args []string) {
 			"certificate_path": certFile,
 			"key_path":         keyFile,
 		},
-	})
+	}
+	if tuicZeroRTT != nil {
+		tuicInbound["zero_rtt_handshake"] = *tuicZeroRTT
+	}
+	cleaned = append(cleaned, tuicInbound)
 
 	cleaned = append(cleaned, map[string]any{
 		"type":                    "hysteria2",
@@ -2104,10 +2108,6 @@ func toolSUIApplyTuicHy2(args []string) {
 			if !strings.HasPrefix(tuicT, "tuic-") || len(tuicT) != 9 {
 				tuicT = fmt.Sprintf("tuic-%s", genRandSuffix())
 			}
-			tuicZeroRTT := true
-			if zr, ok := existingTuic["zero_rtt_handshake"].(bool); ok {
-				tuicZeroRTT = zr
-			}
 			tuicPayload := map[string]any{
 				"id":                 existingTuic["id"],
 				"type":               "tuic",
@@ -2116,8 +2116,10 @@ func toolSUIApplyTuicHy2(args []string) {
 				"listen":             "::",
 				"listen_port":        tuicPort,
 				"congestion_control": cc,
-				"zero_rtt_handshake": tuicZeroRTT,
 				"addrs":              tuicAddrs,
+			}
+			if zr, ok := existingTuic["zero_rtt_handshake"].(bool); ok {
+				tuicPayload["zero_rtt_handshake"] = zr
 			}
 			payBytes, _ := json.Marshal(tuicPayload)
 			_, _ = suiAPICall(baseURL, token, "POST", "save", url.Values{
@@ -2137,7 +2139,6 @@ func toolSUIApplyTuicHy2(args []string) {
 			"listen":             "::",
 			"listen_port":        tuicPort,
 			"congestion_control": cc,
-			"zero_rtt_handshake": true,
 			"addrs":              tuicAddrs,
 		}
 		payBytes, _ := json.Marshal(tuicPayload)

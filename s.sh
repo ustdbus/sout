@@ -493,7 +493,7 @@ BIN="/usr/local/bin/sout-server"
 WORK_DIR="/var/lib/sout"
 [[ ! -d "$WORK_DIR" && -d "/var/lib/fanout" ]] && WORK_DIR="/var/lib/fanout"
 DEFAULT_PORT=43322
-SOUT_VERSION="v5.2.4"
+SOUT_VERSION="v5.2.5"
 
 R='\033[31m'; G='\033[32m'; Y='\033[33m'; B='\033[34m'; D='\033[90m'; N='\033[0m'
 
@@ -964,7 +964,7 @@ show_info() {
   elif [[ -f "${WORK_DIR}/version" ]]; then
     cur_ver=$(cat "${WORK_DIR}/version" 2>/dev/null | tr -d ' \r\n')
   fi
-  [[ -z "$cur_ver" ]] && cur_ver="${SOUT_VERSION:-v5.2.4}"
+  [[ -z "$cur_ver" ]] && cur_ver="${SOUT_VERSION:-v5.2.5}"
 
   echo
   echo -e "  程序版本:    ${G}${cur_ver}${N}"
@@ -3044,7 +3044,7 @@ apply_tuic_hy2_to_singbox() {
     link_server="[${link_server}]"
   fi
 
-  local tuic_link="tuic://${tuic_uuid}:${tuic_pass}@${link_server}:${tuic_port}?sni=${cert_domain}&alpn=h3&congestion_control=${cur_cc}&allow_insecure=${insec_flag}&reduce_rtt=1#TUIC-${cert_domain}"
+  local tuic_link="tuic://${tuic_uuid}:${tuic_pass}@${link_server}:${tuic_port}?sni=${cert_domain}&alpn=h3&congestion_control=${cur_cc}&allow_insecure=${insec_flag}#TUIC-${cert_domain}"
   local hy2_link="hysteria2://${hy2_pass}@${link_server}:${hy2_port}?sni=${cert_domain}&insecure=${insec_flag}#Hy2-${cert_domain}"
 
   mkdir -p "$WORK_DIR"

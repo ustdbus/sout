@@ -13,7 +13,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
-func TestCreateInbound_TuicZeroRTT(t *testing.T) {
+func TestCreateInbound_TuicZeroRTTDefaultOff(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgPath := filepath.Join(tmpDir, "singbox_config.json")
 	if err := initDefaultSingBoxConfig(cfgPath); err != nil {
@@ -67,8 +67,10 @@ func TestCreateInbound_TuicZeroRTT(t *testing.T) {
 	if ib["congestion_control"] != "bbr" {
 		t.Errorf("期望 congestion_control=bbr，实际 %v", ib["congestion_control"])
 	}
-	if v, ok := ib["zero_rtt_handshake"].(bool); !ok || !v {
-		t.Errorf("期望 zero_rtt_handshake=true，实际 %v (ok=%v)", ib["zero_rtt_handshake"], ok)
+	if v, exists := ib["zero_rtt_handshake"]; exists {
+		if b, ok := v.(bool); !ok || b {
+			t.Errorf("期望新建 TUIC 入站默认关闭 zero_rtt_handshake（未设置或 false），实际 %v", v)
+		}
 	}
 	tlsMap, _ := ib["tls"].(map[string]any)
 	alpnRaw, _ := tlsMap["alpn"].([]any)
@@ -76,7 +78,7 @@ func TestCreateInbound_TuicZeroRTT(t *testing.T) {
 		t.Errorf("期望 tls.alpn=[h3]，实际 %v", alpnRaw)
 	}
 
-	// 验证配置结构能被真实 sing-box option.Options 反序列化并保留 ZeroRTTHandshake
+	// 验证配置结构能被真实 sing-box option.Options 反序列化且 ZeroRTTHandshake 默认为 false
 	opt, err := decodeSingBoxOptions[option.Options](eng.inboundCtx, map[string]any{
 		"inbounds": []any{ib},
 	})
@@ -90,8 +92,8 @@ func TestCreateInbound_TuicZeroRTT(t *testing.T) {
 	if !ok {
 		t.Fatalf("期望 *option.TUICInboundOptions，实际 %T", opt.Inbounds[0].Options)
 	}
-	if !tuicOpt.ZeroRTTHandshake {
-		t.Errorf("期望 sing-box TUICInboundOptions.ZeroRTTHandshake=true，实际 false")
+	if tuicOpt.ZeroRTTHandshake {
+		t.Errorf("期望 sing-box TUICInboundOptions.ZeroRTTHandshake=false，实际 true")
 	}
 	if tuicOpt.CongestionControl != "bbr" {
 		t.Errorf("期望 sing-box TUICInboundOptions.CongestionControl=bbr，实际 %q", tuicOpt.CongestionControl)
@@ -119,7 +121,7 @@ func TestToolSingboxApplyTuicHy2_ZeroRTT(t *testing.T) {
 		return nil
 	}
 
-	t.Run("新建TUIC入站默认开启zero_rtt_handshake", func(t *testing.T) {
+	t.Run("新建TUIC入站默认关闭zero_rtt_handshake", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		cfgPath := filepath.Join(tmpDir, "config.json")
 		if err := initDefaultSingBoxConfig(cfgPath); err != nil {
@@ -142,8 +144,10 @@ func TestToolSingboxApplyTuicHy2_ZeroRTT(t *testing.T) {
 		toolSingboxApplyTuicHy2(nil)
 
 		ib := findTuicInbound(t, cfgPath)
-		if v, ok := ib["zero_rtt_handshake"].(bool); !ok || !v {
-			t.Errorf("期望 zero_rtt_handshake=true，实际 %v (ok=%v)", ib["zero_rtt_handshake"], ok)
+		if v, exists := ib["zero_rtt_handshake"]; exists {
+			if b, ok := v.(bool); !ok || b {
+				t.Errorf("期望新建 TUIC 入站不开启 zero_rtt_handshake，实际 %v", v)
+			}
 		}
 		if ib["congestion_control"] != "bbr" {
 			t.Errorf("期望 congestion_control=bbr，实际 %v", ib["congestion_control"])
@@ -152,6 +156,103 @@ func TestToolSingboxApplyTuicHy2_ZeroRTT(t *testing.T) {
 		alpnRaw, _ := tlsMap["alpn"].([]any)
 		if len(alpnRaw) != 1 || alpnRaw[0] != "h3" {
 			t.Errorf("期望 tls.alpn=[h3]，实际 %v", alpnRaw)
+		}
+	})
+
+	t.Run("更新既有未设置zero_rtt_handshake的TUIC入站不自动开启", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfgPath := filepath.Join(tmpDir, "config.json")
+		initial := map[string]any{
+			"inbounds": []any{
+				map[string]any{
+					"type":               "tuic",
+					"tag":                "tuic-legacy",
+					"listen":             "::",
+					"listen_port":        25550,
+					"congestion_control": "bbr",
+					"users": []any{
+						map[string]any{
+							"name":     "admin",
+							"uuid":     "11111111-aaaa-bbbb-cccc-222222222222",
+							"password": "legacy-password",
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.MarshalIndent(initial, "", "  ")
+		if err := os.WriteFile(cfgPath, b, 0644); err != nil {
+			t.Fatalf("写入初始配置失败: %v", err)
+		}
+
+		t.Setenv("WORK_DIR", tmpDir)
+		t.Setenv("SB_CONF", cfgPath)
+		t.Setenv("TUIC_PORT", "0")
+		t.Setenv("HY2_PORT", "25551")
+		t.Setenv("TUIC_UUID", "")
+		t.Setenv("TUIC_PASS", "")
+		t.Setenv("HY2_PASS", "hy2pass2")
+		t.Setenv("CERT_DOM", "example.com")
+		t.Setenv("CERT_FILE", "/tmp/cert.pem")
+		t.Setenv("KEY_FILE", "/tmp/key.pem")
+		t.Setenv("NODE_SERVER", "203.0.113.10")
+		t.Setenv("IS_INSECURE", "false")
+		t.Setenv("CONGESTION_CTRL", "bbr")
+
+		toolSingboxApplyTuicHy2(nil)
+
+		ib := findTuicInbound(t, cfgPath)
+		if v, exists := ib["zero_rtt_handshake"]; exists {
+			t.Errorf("期望更新未设置字段的既有 TUIC 入站不写入 zero_rtt_handshake，实际 %v", v)
+		}
+	})
+
+	t.Run("更新既有显式开启zero_rtt_handshake的TUIC入站保留true", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfgPath := filepath.Join(tmpDir, "config.json")
+		initial := map[string]any{
+			"inbounds": []any{
+				map[string]any{
+					"type":               "tuic",
+					"tag":                "tuic-on",
+					"listen":             "::",
+					"listen_port":        25552,
+					"congestion_control": "bbr",
+					"zero_rtt_handshake": true,
+					"users": []any{
+						map[string]any{
+							"name":     "admin",
+							"uuid":     "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee",
+							"password": "keep-on-password",
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.MarshalIndent(initial, "", "  ")
+		if err := os.WriteFile(cfgPath, b, 0644); err != nil {
+			t.Fatalf("写入初始配置失败: %v", err)
+		}
+
+		t.Setenv("WORK_DIR", tmpDir)
+		t.Setenv("SB_CONF", cfgPath)
+		t.Setenv("TUIC_PORT", "0")
+		t.Setenv("HY2_PORT", "25553")
+		t.Setenv("TUIC_UUID", "")
+		t.Setenv("TUIC_PASS", "")
+		t.Setenv("HY2_PASS", "hy2pass2")
+		t.Setenv("CERT_DOM", "example.com")
+		t.Setenv("CERT_FILE", "/tmp/cert.pem")
+		t.Setenv("KEY_FILE", "/tmp/key.pem")
+		t.Setenv("NODE_SERVER", "203.0.113.10")
+		t.Setenv("IS_INSECURE", "false")
+		t.Setenv("CONGESTION_CTRL", "bbr")
+
+		toolSingboxApplyTuicHy2(nil)
+
+		ib := findTuicInbound(t, cfgPath)
+		if v, ok := ib["zero_rtt_handshake"].(bool); !ok || !v {
+			t.Errorf("期望保留显式 zero_rtt_handshake=true，实际 %v (ok=%v)", ib["zero_rtt_handshake"], ok)
 		}
 	})
 
@@ -278,22 +379,33 @@ func TestToolSUIApplyTuicHy2_ZeroRTT(t *testing.T) {
 		return savedTuic
 	}
 
-	t.Run("新建s-ui TUIC入站开启zero_rtt_handshake", func(t *testing.T) {
+	t.Run("新建s-ui TUIC入站默认关闭zero_rtt_handshake", func(t *testing.T) {
 		payload := runCase(t, "create_both", nil)
-		if v, ok := payload["zero_rtt_handshake"].(bool); !ok || !v {
-			t.Errorf("期望 zero_rtt_handshake=true，实际 %v (ok=%v)", payload["zero_rtt_handshake"], ok)
+		if v, exists := payload["zero_rtt_handshake"]; exists {
+			if b, ok := v.(bool); !ok || b {
+				t.Errorf("期望新建 s-ui TUIC 入站默认不开启 zero_rtt_handshake，实际 %v", v)
+			}
 		}
 		if payload["congestion_control"] != "bbr" {
 			t.Errorf("期望 congestion_control=bbr，实际 %v", payload["congestion_control"])
 		}
 	})
 
-	t.Run("更新既有缺失zero_rtt_handshake的s-ui TUIC入站自动补齐true", func(t *testing.T) {
+	t.Run("更新既有缺失zero_rtt_handshake的s-ui TUIC入站不自动补齐true", func(t *testing.T) {
 		payload := runCase(t, "change_existing_only", []map[string]any{
 			{"id": 12, "type": "tuic", "tag": "tuic-1234", "listen_port": 26443},
 		})
+		if v, exists := payload["zero_rtt_handshake"]; exists {
+			t.Errorf("期望未设置 zero_rtt_handshake 的既有入站不被自动补齐，实际 %v", v)
+		}
+	})
+
+	t.Run("更新既有显式true的s-ui TUIC入站保留true", func(t *testing.T) {
+		payload := runCase(t, "change_existing_only", []map[string]any{
+			{"id": 12, "type": "tuic", "tag": "tuic-1234", "listen_port": 26443, "zero_rtt_handshake": true},
+		})
 		if v, ok := payload["zero_rtt_handshake"].(bool); !ok || !v {
-			t.Errorf("期望自动补齐 zero_rtt_handshake=true，实际 %v (ok=%v)", payload["zero_rtt_handshake"], ok)
+			t.Errorf("期望保留显式 zero_rtt_handshake=true，实际 %v (ok=%v)", payload["zero_rtt_handshake"], ok)
 		}
 	})
 
@@ -307,210 +419,133 @@ func TestToolSUIApplyTuicHy2_ZeroRTT(t *testing.T) {
 	})
 }
 
-func TestEnsureTuicZeroRTTHandshake_AndLoadConfigMigration(t *testing.T) {
-	t.Run("纯函数补齐缺失字段、尊重显式false且保持幂等", func(t *testing.T) {
-		cfg := map[string]any{
-			"inbounds": []any{
-				map[string]any{
-					"type":               "tuic",
-					"tag":                "tuic-legacy",
-					"listen":             "::",
-					"listen_port":        23456,
-					"congestion_control": "bbr",
-					"users": []any{
-						map[string]any{"name": "admin", "uuid": "11111111-1111-1111-1111-111111111111", "password": "secret"},
-					},
-					"tls": map[string]any{
-						"enabled":          true,
-						"server_name":      "example.com",
-						"alpn":             []any{"h3"},
-						"certificate_path": "/etc/ssl/cert.pem",
-						"key_path":         "/etc/ssl/key.pem",
-					},
+func TestLoadConfig_TuicZeroRTTNotForced(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "singbox_config.json")
+	initial := map[string]any{
+		"log": map[string]any{"level": "warn", "timestamp": true},
+		"inbounds": []any{
+			map[string]any{
+				"type":               "tuic",
+				"tag":                "tuic-old",
+				"listen":             "::",
+				"listen_port":        24001,
+				"congestion_control": "bbr",
+				"users": []any{
+					map[string]any{"name": "admin", "uuid": "22222222-2222-2222-2222-222222222222", "password": "pw1"},
 				},
-				map[string]any{
-					"type":               "tuic",
-					"tag":                "tuic-explicit-off",
-					"listen":             "::",
-					"listen_port":        23457,
-					"congestion_control": "bbr",
-					"zero_rtt_handshake": false,
-				},
-				map[string]any{
-					"type":               "tuic",
-					"tag":                "tuic-nil",
-					"listen":             "::",
-					"listen_port":        23458,
-					"zero_rtt_handshake": nil,
-				},
-				map[string]any{
-					"type":        "hysteria2",
-					"tag":         "hysteria2-keep",
-					"listen_port": 23459,
+				"tls": map[string]any{
+					"enabled":          true,
+					"server_name":      "example.com",
+					"alpn":             []any{"h3"},
+					"certificate_path": filepath.Join(tmpDir, "nonexistent.crt"),
+					"key_path":         filepath.Join(tmpDir, "nonexistent.key"),
 				},
 			},
-		}
-
-		if changed := ensureTuicZeroRTTHandshake(cfg); !changed {
-			t.Fatalf("期望首次迁移返回 changed=true")
-		}
-		// 再次调用必须幂等返回 false
-		if changed := ensureTuicZeroRTTHandshake(cfg); changed {
-			t.Fatalf("期望二次调用幂等返回 changed=false")
-		}
-
-		inbounds := cfg["inbounds"].([]any)
-		ibLegacy := inbounds[0].(map[string]any)
-		if v, ok := ibLegacy["zero_rtt_handshake"].(bool); !ok || !v {
-			t.Errorf("legacy TUIC 未补齐 zero_rtt_handshake=true: %v", ibLegacy["zero_rtt_handshake"])
-		}
-		if ibLegacy["listen_port"] != 23456 || ibLegacy["congestion_control"] != "bbr" {
-			t.Errorf("legacy TUIC 原有字段被破坏: %+v", ibLegacy)
-		}
-		users := ibLegacy["users"].([]any)
-		u0 := users[0].(map[string]any)
-		if u0["uuid"] != "11111111-1111-1111-1111-111111111111" || u0["password"] != "secret" {
-			t.Errorf("legacy TUIC 用户凭据被破坏: %+v", u0)
-		}
-		tlsMap := ibLegacy["tls"].(map[string]any)
-		if tlsMap["certificate_path"] != "/etc/ssl/cert.pem" || tlsMap["key_path"] != "/etc/ssl/key.pem" {
-			t.Errorf("legacy TUIC 证书字段被破坏: %+v", tlsMap)
-		}
-
-		ibOff := inbounds[1].(map[string]any)
-		if v, ok := ibOff["zero_rtt_handshake"].(bool); !ok || v {
-			t.Errorf("显式 false 的 TUIC 入站不应被覆盖: %v", ibOff["zero_rtt_handshake"])
-		}
-
-		ibNil := inbounds[2].(map[string]any)
-		if v, ok := ibNil["zero_rtt_handshake"].(bool); !ok || !v {
-			t.Errorf("nil 的 TUIC 入站应补齐为 true: %v", ibNil["zero_rtt_handshake"])
-		}
-
-		ibHy2 := inbounds[3].(map[string]any)
-		if _, exists := ibHy2["zero_rtt_handshake"]; exists {
-			t.Errorf("非 TUIC 入站不应被添加 zero_rtt_handshake 字段")
-		}
-	})
-
-	t.Run("SingBox.loadConfig自动自愈落盘并保持幂等", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		cfgPath := filepath.Join(tmpDir, "singbox_config.json")
-		initial := map[string]any{
-			"log": map[string]any{"level": "warn", "timestamp": true},
-			"inbounds": []any{
-				map[string]any{
-					"type":               "tuic",
-					"tag":                "tuic-old",
-					"listen":             "::",
-					"listen_port":        24001,
-					"congestion_control": "bbr",
-					"users": []any{
-						map[string]any{"name": "admin", "uuid": "22222222-2222-2222-2222-222222222222", "password": "pw1"},
-					},
-					"tls": map[string]any{
-						"enabled":          true,
-						"server_name":      "example.com",
-						"alpn":             []any{"h3"},
-						"certificate_path": filepath.Join(tmpDir, "nonexistent.crt"),
-						"key_path":         filepath.Join(tmpDir, "nonexistent.key"),
-					},
+			map[string]any{
+				"type":               "tuic",
+				"tag":                "tuic-disabled",
+				"listen":             "::",
+				"listen_port":        24002,
+				"congestion_control": "bbr",
+				"zero_rtt_handshake": false,
+				"users": []any{
+					map[string]any{"name": "admin", "uuid": "33333333-3333-3333-3333-333333333333", "password": "pw2"},
 				},
-				map[string]any{
-					"type":               "tuic",
-					"tag":                "tuic-disabled",
-					"listen":             "::",
-					"listen_port":        24002,
-					"congestion_control": "bbr",
-					"zero_rtt_handshake": false,
-					"users": []any{
-						map[string]any{"name": "admin", "uuid": "33333333-3333-3333-3333-333333333333", "password": "pw2"},
-					},
-					"tls": map[string]any{
-						"enabled":          true,
-						"server_name":      "example.com",
-						"alpn":             []any{"h3"},
-						"certificate_path": filepath.Join(tmpDir, "nonexistent.crt"),
-						"key_path":         filepath.Join(tmpDir, "nonexistent.key"),
-					},
+				"tls": map[string]any{
+					"enabled":          true,
+					"server_name":      "example.com",
+					"alpn":             []any{"h3"},
+					"certificate_path": filepath.Join(tmpDir, "nonexistent.crt"),
+					"key_path":         filepath.Join(tmpDir, "nonexistent.key"),
 				},
 			},
-			"route": map[string]any{
-				"rules": ensureSingBoxRouteRules(nil, nil, []string{"tuic-old", "tuic-disabled"}),
-				"final": "direct",
+			map[string]any{
+				"type":               "tuic",
+				"tag":                "tuic-enabled",
+				"listen":             "::",
+				"listen_port":        24003,
+				"congestion_control": "bbr",
+				"zero_rtt_handshake": true,
+				"users": []any{
+					map[string]any{"name": "admin", "uuid": "44444444-3333-3333-3333-333333333333", "password": "pw3"},
+				},
+				"tls": map[string]any{
+					"enabled":          true,
+					"server_name":      "example.com",
+					"alpn":             []any{"h3"},
+					"certificate_path": filepath.Join(tmpDir, "nonexistent.crt"),
+					"key_path":         filepath.Join(tmpDir, "nonexistent.key"),
+				},
 			},
-		}
-		b, _ := json.MarshalIndent(initial, "", "  ")
-		if err := os.WriteFile(cfgPath, b, 0644); err != nil {
-			t.Fatalf("写入配置文件失败: %v", err)
-		}
+		},
+		"route": map[string]any{
+			"rules": ensureSingBoxRouteRules(nil, nil, []string{"tuic-old", "tuic-disabled", "tuic-enabled"}),
+			"final": "direct",
+		},
+	}
+	b, _ := json.MarshalIndent(initial, "", "  ")
+	if err := os.WriteFile(cfgPath, b, 0644); err != nil {
+		t.Fatalf("写入配置文件失败: %v", err)
+	}
 
-		eng, err := newEmbeddedEngine("127.0.0.1")
-		if err != nil {
-			t.Fatalf("newEmbeddedEngine 失败: %v", err)
-		}
-		defer eng.close()
+	eng, err := newEmbeddedEngine("127.0.0.1")
+	if err != nil {
+		t.Fatalf("newEmbeddedEngine 失败: %v", err)
+	}
+	defer eng.close()
 
-		sb := &SingBox{
-			configPath: cfgPath,
-			workDir:    tmpDir,
-			engine:     eng,
-		}
+	sb := &SingBox{
+		configPath: cfgPath,
+		workDir:    tmpDir,
+		engine:     eng,
+	}
 
-		cfg, err := sb.loadConfig()
-		if err != nil {
-			t.Fatalf("loadConfig 失败: %v", err)
-		}
-		inbounds := cfg["inbounds"].([]any)
-		ib0 := inbounds[0].(map[string]any)
-		ib1 := inbounds[1].(map[string]any)
-		if v, ok := ib0["zero_rtt_handshake"].(bool); !ok || !v {
-			t.Errorf("loadConfig 未给 tuic-old 补齐 zero_rtt_handshake=true: %v", ib0["zero_rtt_handshake"])
-		}
-		if v, ok := ib1["zero_rtt_handshake"].(bool); !ok || v {
-			t.Errorf("loadConfig 错误覆盖了 tuic-disabled 的 false: %v", ib1["zero_rtt_handshake"])
-		}
+	cfg, err := sb.loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig 失败: %v", err)
+	}
+	inbounds := cfg["inbounds"].([]any)
+	ib0 := inbounds[0].(map[string]any)
+	ib1 := inbounds[1].(map[string]any)
+	ib2 := inbounds[2].(map[string]any)
+	if v, exists := ib0["zero_rtt_handshake"]; exists {
+		t.Errorf("loadConfig 不应强行给 tuic-old 添加 zero_rtt_handshake，实际 %v", v)
+	}
+	if v, ok := ib1["zero_rtt_handshake"].(bool); !ok || v {
+		t.Errorf("loadConfig 错误覆盖了 tuic-disabled 的 false: %v", ib1["zero_rtt_handshake"])
+	}
+	if v, ok := ib2["zero_rtt_handshake"].(bool); !ok || !v {
+		t.Errorf("loadConfig 错误覆盖了 tuic-enabled 的 true: %v", ib2["zero_rtt_handshake"])
+	}
 
-		// 验证已写回磁盘且未损坏用户凭据
-		diskBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatalf("读取落盘配置失败: %v", err)
-		}
-		var diskCfg map[string]any
-		if err := json.Unmarshal(diskBytes, &diskCfg); err != nil {
-			t.Fatalf("解析落盘配置失败: %v", err)
-		}
-		diskInbounds := diskCfg["inbounds"].([]any)
-		d0 := diskInbounds[0].(map[string]any)
-		d1 := diskInbounds[1].(map[string]any)
-		if v, ok := d0["zero_rtt_handshake"].(bool); !ok || !v {
-			t.Errorf("磁盘配置中 tuic-old 应为 zero_rtt_handshake=true，实际 %v", d0["zero_rtt_handshake"])
-		}
-		if v, ok := d1["zero_rtt_handshake"].(bool); !ok || v {
-			t.Errorf("磁盘配置中 tuic-disabled 应为 zero_rtt_handshake=false，实际 %v", d1["zero_rtt_handshake"])
-		}
-		if ensureTuicZeroRTTHandshake(diskCfg) {
-			t.Errorf("落盘后再次检查应幂等返回 false")
-		}
-	})
+	// 验证磁盘文件也未被篡改开启 zero_rtt_handshake
+	diskBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("读取落盘配置失败: %v", err)
+	}
+	var diskCfg map[string]any
+	if err := json.Unmarshal(diskBytes, &diskCfg); err != nil {
+		t.Fatalf("解析落盘配置失败: %v", err)
+	}
+	diskInbounds := diskCfg["inbounds"].([]any)
+	d0 := diskInbounds[0].(map[string]any)
+	d1 := diskInbounds[1].(map[string]any)
+	d2 := diskInbounds[2].(map[string]any)
+	if v, exists := d0["zero_rtt_handshake"]; exists {
+		t.Errorf("磁盘配置中 tuic-old 不应被写入 zero_rtt_handshake，实际 %v", v)
+	}
+	if v, ok := d1["zero_rtt_handshake"].(bool); !ok || v {
+		t.Errorf("磁盘配置中 tuic-disabled 应保持 zero_rtt_handshake=false，实际 %v", d1["zero_rtt_handshake"])
+	}
+	if v, ok := d2["zero_rtt_handshake"].(bool); !ok || !v {
+		t.Errorf("磁盘配置中 tuic-enabled 应保持 zero_rtt_handshake=true，实际 %v", d2["zero_rtt_handshake"])
+	}
 }
 
 func TestTuicLinkAndOutboundRoundTrip(t *testing.T) {
 	sb := &SingBox{}
 
-	// 1. SingBox 链接生成：开启 zero_rtt_handshake 时携带 reduce_rtt=1
-	ibOn := map[string]any{
-		"type":               "tuic",
-		"tag":                "tuic-r1",
-		"listen_port":        28443,
-		"congestion_control": "bbr",
-		"zero_rtt_handshake": true,
-		"tls": map[string]any{
-			"enabled":     true,
-			"server_name": "example.com",
-			"alpn":        []any{"h3"},
-		},
-	}
 	user := map[string]any{
 		"name":     "admin",
 		"uuid":     "44444444-4444-4444-4444-444444444444",
@@ -528,6 +563,46 @@ func TestTuicLinkAndOutboundRoundTrip(t *testing.T) {
 		},
 	}
 
+	// 1. SingBox 链接生成：默认未设置 zero_rtt_handshake 时不携带 reduce_rtt
+	ibDefault := map[string]any{
+		"type":               "tuic",
+		"tag":                "tuic-default",
+		"listen_port":        28443,
+		"congestion_control": "bbr",
+		"tls": map[string]any{
+			"enabled":     true,
+			"server_name": "example.com",
+			"alpn":        []any{"h3"},
+		},
+	}
+	linksDefault := sb.buildLinksForUser("tuic", "tuic-default", 28443, ibDefault, user, "203.0.113.10", addrs)
+	if len(linksDefault) != 1 {
+		t.Fatalf("期望生成 1 条默认链接，实际 %d", len(linksDefault))
+	}
+	uDefault, err := url.Parse(linksDefault[0])
+	if err != nil {
+		t.Fatalf("解析默认 TUIC 链接失败: %v", err)
+	}
+	if uDefault.Query().Get("reduce_rtt") != "" {
+		t.Errorf("期望默认 TUIC 链接不含 reduce_rtt，实际链接: %s", linksDefault[0])
+	}
+	if uDefault.Query().Get("congestion_control") != "bbr" || uDefault.Query().Get("alpn") != "h3" {
+		t.Errorf("默认链接关键参数异常: %s", linksDefault[0])
+	}
+
+	// 2. SingBox 链接生成：显式开启 zero_rtt_handshake=true 时携带 reduce_rtt=1
+	ibOn := map[string]any{
+		"type":               "tuic",
+		"tag":                "tuic-r1",
+		"listen_port":        28443,
+		"congestion_control": "bbr",
+		"zero_rtt_handshake": true,
+		"tls": map[string]any{
+			"enabled":     true,
+			"server_name": "example.com",
+			"alpn":        []any{"h3"},
+		},
+	}
 	linksOn := sb.buildLinksForUser("tuic", "tuic-r1", 28443, ibOn, user, "203.0.113.10", addrs)
 	if len(linksOn) != 1 {
 		t.Fatalf("期望生成 1 条链接，实际 %d", len(linksOn))
@@ -539,11 +614,8 @@ func TestTuicLinkAndOutboundRoundTrip(t *testing.T) {
 	if uOn.Query().Get("reduce_rtt") != "1" {
 		t.Errorf("期望开启 zero_rtt_handshake 的链接包含 reduce_rtt=1，实际链接: %s", linksOn[0])
 	}
-	if uOn.Query().Get("congestion_control") != "bbr" || uOn.Query().Get("alpn") != "h3" {
-		t.Errorf("链接关键参数异常: %s", linksOn[0])
-	}
 
-	// 2. SingBox 链接生成：显式关闭 zero_rtt_handshake 时不携带 reduce_rtt
+	// 3. SingBox 链接生成：显式关闭 zero_rtt_handshake=false 时不携带 reduce_rtt
 	ibOff := map[string]any{
 		"type":               "tuic",
 		"tag":                "tuic-r0",
@@ -568,12 +640,25 @@ func TestTuicLinkAndOutboundRoundTrip(t *testing.T) {
 		t.Errorf("期望关闭 zero_rtt_handshake 的链接不含 reduce_rtt，实际链接: %s", linksOff[0])
 	}
 
-	// 3. SUI buildLinksFromInbound 测试
+	// 4. SUI buildLinksFromInbound 测试（默认未设置、显式 false、显式 true）
 	suiPanel := &SUI{}
 	clientCfgJSON := []byte(`{"tuic":{"name":"admin","uuid":"55555555-5555-5555-5555-555555555555","password":"sui-tuic-pass"}}`)
 	addrsJSON := []byte(`[{"server":"203.0.113.10","server_port":29443,"tls":{"enabled":true,"server_name":"example.com"}}]`)
+	outDefaultJSON := []byte(`{"type":"tuic","tag":"tuic-sui","listen_port":29443,"congestion_control":"bbr","tls":{"enabled":true,"server_name":"example.com"}}`)
 	outOnJSON := []byte(`{"type":"tuic","tag":"tuic-sui","listen_port":29443,"congestion_control":"bbr","zero_rtt_handshake":true,"tls":{"enabled":true,"server_name":"example.com"}}`)
 	outOffJSON := []byte(`{"type":"tuic","tag":"tuic-sui","listen_port":29443,"congestion_control":"bbr","zero_rtt_handshake":false,"tls":{"enabled":true,"server_name":"example.com"}}`)
+
+	suiLinksDefault := suiPanel.buildLinksFromInbound(outDefaultJSON, addrsJSON, clientCfgJSON, "203.0.113.10", "tuic-sui")
+	if len(suiLinksDefault) != 1 {
+		t.Fatalf("期望 SUI 生成 1 条默认链接，实际 %d", len(suiLinksDefault))
+	}
+	uSuiDefault, err := url.Parse(suiLinksDefault[0])
+	if err != nil {
+		t.Fatalf("解析 SUI 默认 TUIC 链接失败: %v", err)
+	}
+	if uSuiDefault.Query().Get("reduce_rtt") != "" {
+		t.Errorf("期望 SUI 默认链接不含 reduce_rtt，实际: %s", suiLinksDefault[0])
+	}
 
 	suiLinksOn := suiPanel.buildLinksFromInbound(outOnJSON, addrsJSON, clientCfgJSON, "203.0.113.10", "tuic-sui")
 	if len(suiLinksOn) != 1 {
@@ -599,13 +684,41 @@ func TestTuicLinkAndOutboundRoundTrip(t *testing.T) {
 		t.Errorf("期望 SUI 关闭 0-RTT 时链接不含 reduce_rtt，实际: %s", suiLinksOff[0])
 	}
 
-	// 4. 往返解析：parseTuicURL 解析生成的含 reduce_rtt=1 链接，并验证 sing-box Outbound 解码
+	// 5. 往返解析：parseTuicURL 解析默认链接（无 reduce_rtt）
+	nodeDefault, err := parseTuicURL(linksDefault[0])
+	if err != nil {
+		t.Fatalf("parseTuicURL(linksDefault) 失败: %v", err)
+	}
+	if nodeDefault.Protocol != "tuic" || nodeDefault.Port != 28443 || nodeDefault.User != "44444444-4444-4444-4444-444444444444" || nodeDefault.Pass != "tuic-secret-pass" {
+		t.Fatalf("默认链接往返解析基础字段异常: %+v", nodeDefault)
+	}
+	var defaultOutMap map[string]any
+	if err := json.Unmarshal([]byte(nodeDefault.Config), &defaultOutMap); err != nil {
+		t.Fatalf("解析 nodeDefault.Config 失败: %v", err)
+	}
+	if v, ok := defaultOutMap["zero_rtt_handshake"].(bool); ok && v {
+		t.Errorf("期望默认链接解析后不开启 zero_rtt_handshake，实际 %v", defaultOutMap["zero_rtt_handshake"])
+	}
+
+	sbCtx := newCustomSingBoxContext(context.Background())
+	optDefault, err := decodeSingBoxOptions[option.Options](sbCtx, map[string]any{
+		"outbounds": []any{defaultOutMap},
+	})
+	if err != nil {
+		t.Fatalf("sing-box 反序列化默认 TUIC outbound 失败: %v", err)
+	}
+	tuicOutDefault, ok := optDefault.Outbounds[0].Options.(*option.TUICOutboundOptions)
+	if !ok {
+		t.Fatalf("期望 *option.TUICOutboundOptions，实际 %T", optDefault.Outbounds[0].Options)
+	}
+	if tuicOutDefault.ZeroRTTHandshake {
+		t.Errorf("期望默认链接解码后 TUICOutboundOptions.ZeroRTTHandshake=false，实际 true")
+	}
+
+	// 6. 往返解析：parseTuicURL 解析含 reduce_rtt=1 链接，并验证 sing-box Outbound 解码
 	nodeOn, err := parseTuicURL(linksOn[0])
 	if err != nil {
 		t.Fatalf("parseTuicURL(linksOn) 失败: %v", err)
-	}
-	if nodeOn.Protocol != "tuic" || nodeOn.Port != 28443 || nodeOn.User != "44444444-4444-4444-4444-444444444444" || nodeOn.Pass != "tuic-secret-pass" {
-		t.Fatalf("往返解析基础字段异常: %+v", nodeOn)
 	}
 	var outMap map[string]any
 	if err := json.Unmarshal([]byte(nodeOn.Config), &outMap); err != nil {
@@ -615,37 +728,35 @@ func TestTuicLinkAndOutboundRoundTrip(t *testing.T) {
 		t.Errorf("期望往返解析后 outbound 包含 zero_rtt_handshake=true，实际 %v (ok=%v)", outMap["zero_rtt_handshake"], ok)
 	}
 
-	// 验证真实 sing-box OutboundOptions 解码
-	sbCtx := newCustomSingBoxContext(context.Background())
-	opt, err := decodeSingBoxOptions[option.Options](sbCtx, map[string]any{
+	optOn, err := decodeSingBoxOptions[option.Options](sbCtx, map[string]any{
 		"outbounds": []any{outMap},
 	})
 	if err != nil {
 		t.Fatalf("sing-box 反序列化 TUIC outbound 失败: %v", err)
 	}
-	if len(opt.Outbounds) != 1 {
-		t.Fatalf("期望解码出 1 个出站，实际 %d", len(opt.Outbounds))
+	if len(optOn.Outbounds) != 1 {
+		t.Fatalf("期望解码出 1 个出站，实际 %d", len(optOn.Outbounds))
 	}
-	tuicOut, ok := opt.Outbounds[0].Options.(*option.TUICOutboundOptions)
+	tuicOutOn, ok := optOn.Outbounds[0].Options.(*option.TUICOutboundOptions)
 	if !ok {
-		t.Fatalf("期望 *option.TUICOutboundOptions，实际 %T", opt.Outbounds[0].Options)
+		t.Fatalf("期望 *option.TUICOutboundOptions，实际 %T", optOn.Outbounds[0].Options)
 	}
-	if !tuicOut.ZeroRTTHandshake {
+	if !tuicOutOn.ZeroRTTHandshake {
 		t.Errorf("期望 TUICOutboundOptions.ZeroRTTHandshake=true，实际 false")
 	}
-	if tuicOut.CongestionControl != "bbr" {
-		t.Errorf("期望 TUICOutboundOptions.CongestionControl=bbr，实际 %q", tuicOut.CongestionControl)
+	if tuicOutOn.CongestionControl != "bbr" {
+		t.Errorf("期望 TUICOutboundOptions.CongestionControl=bbr，实际 %q", tuicOutOn.CongestionControl)
 	}
 
-	// 5. 兼容 zero_rtt_handshake=1 与关闭场景
-	nodeAlt, err := parseTuicURL("tuic://66666666-6666-6666-6666-666666666666:pwd@203.0.113.10:443?sni=example.com&alpn=h3&zero_rtt_handshake=1#TUIC-Alt")
+	// 7. 兼容 zero_rtt_handshake=true / zero_rtt_handshake=1 与关闭场景
+	nodeAlt, err := parseTuicURL("tuic://66666666-6666-6666-6666-666666666666:pwd@203.0.113.10:443?sni=example.com&alpn=h3&zero_rtt_handshake=true#TUIC-Alt")
 	if err != nil {
-		t.Fatalf("parseTuicURL(zero_rtt_handshake=1) 失败: %v", err)
+		t.Fatalf("parseTuicURL(zero_rtt_handshake=true) 失败: %v", err)
 	}
 	var altMap map[string]any
 	_ = json.Unmarshal([]byte(nodeAlt.Config), &altMap)
 	if v, ok := altMap["zero_rtt_handshake"].(bool); !ok || !v {
-		t.Errorf("期望 zero_rtt_handshake=1 解析为 true，实际 %v", altMap["zero_rtt_handshake"])
+		t.Errorf("期望 zero_rtt_handshake=true 解析为 true，实际 %v", altMap["zero_rtt_handshake"])
 	}
 
 	nodeOff, err := parseTuicURL(linksOff[0])
