@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,12 +46,88 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-const soutDynamicOutboundType = "sout-dynamic"
+const (
+	soutDynamicOutboundType = "sout-dynamic"
+	dnsStrategyPreferIPv4   = "prefer_ipv4"
+	dnsStrategyPreferIPv6   = "prefer_ipv6"
+	defaultSoutDataDirPath  = "/var/lib/sout"
+)
+
+const outboundDNSStrategyCacheTTL = 30 * time.Second
 
 var (
 	globalEngineMu sync.Mutex
 	globalEngine   *embeddedEngine
+
+	outboundDNSStrategyCacheMu  sync.Mutex
+	outboundDNSStrategyCacheDir string
+	outboundDNSStrategyCacheVal string
+	outboundDNSStrategyCacheAt  time.Time
 )
+
+type ipLookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+// resolveOutboundDNSStrategyForDir 根据 dataDir/network_mode 判定出站 DNS 策略：
+// 仅当内容为 ipv6_only 时返回 prefer_ipv6；双栈、ipv4_only、文件缺失或其它值一律默认 prefer_ipv4。
+func resolveOutboundDNSStrategyForDir(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return dnsStrategyPreferIPv4
+	}
+	data, err := os.ReadFile(filepath.Join(dataDir, "network_mode"))
+	if err != nil {
+		return dnsStrategyPreferIPv4
+	}
+	if strings.EqualFold(strings.TrimSpace(string(data)), "ipv6_only") {
+		return dnsStrategyPreferIPv6
+	}
+	return dnsStrategyPreferIPv4
+}
+
+func defaultSoutDataDir() string {
+	if mgr := getGlobalManager(); mgr != nil && strings.TrimSpace(mgr.workDir) != "" {
+		return mgr.workDir
+	}
+	return defaultSoutDataDirPath
+}
+
+func resolveDNSStrategyFor(dataDir string, bypassCache bool) string {
+	if strings.TrimSpace(dataDir) != "" {
+		return resolveOutboundDNSStrategyForDir(dataDir)
+	}
+	dir := defaultSoutDataDir()
+	if !bypassCache {
+		outboundDNSStrategyCacheMu.Lock()
+		if outboundDNSStrategyCacheDir == dir && outboundDNSStrategyCacheVal != "" && time.Since(outboundDNSStrategyCacheAt) < outboundDNSStrategyCacheTTL {
+			val := outboundDNSStrategyCacheVal
+			outboundDNSStrategyCacheMu.Unlock()
+			return val
+		}
+		outboundDNSStrategyCacheMu.Unlock()
+	}
+
+	val := resolveOutboundDNSStrategyForDir(dir)
+	outboundDNSStrategyCacheMu.Lock()
+	outboundDNSStrategyCacheDir = dir
+	outboundDNSStrategyCacheVal = val
+	outboundDNSStrategyCacheAt = time.Now()
+	outboundDNSStrategyCacheMu.Unlock()
+	return val
+}
+
+func buildEmbeddedDNSConfig(strategy string) map[string]any {
+	if strategy != dnsStrategyPreferIPv6 {
+		strategy = dnsStrategyPreferIPv4
+	}
+	return map[string]any{
+		"strategy": strategy,
+		"servers": []any{
+			map[string]any{
+				"tag":  "default-dns",
+				"type": "local",
+			},
+		},
+	}
+}
 
 func getEmbeddedEngine() *embeddedEngine {
 	globalEngineMu.Lock()
@@ -99,6 +176,8 @@ type embeddedEngine struct {
 	chainUpstreamTag  string
 	chainUpstreamSlot int
 	listenIP          string
+	dataDir           string
+	lookupIP          ipLookupFunc
 }
 
 func (e *embeddedEngine) SetTunnelProvider(p TunnelProvider) {
@@ -282,15 +361,7 @@ func (e *embeddedEngine) rebuildInboundBoxLocked() error {
 		inboundsRaw = append(inboundsRaw, cfg)
 	}
 
-	dnsConfig := map[string]any{
-		"strategy": "prefer_ipv6",
-		"servers": []any{
-			map[string]any{
-				"tag":  "default-dns",
-				"type": "local",
-			},
-		},
-	}
+	dnsConfig := buildEmbeddedDNSConfig(resolveDNSStrategyFor(e.dataDir, true))
 
 	boxConfig := map[string]any{
 		"log": map[string]any{
@@ -513,15 +584,7 @@ func (e *embeddedEngine) rebuildOutboundBoxLocked() error {
 		e.userRoutes = nextUsers
 	}
 
-	dnsConfig := map[string]any{
-		"strategy": "prefer_ipv6",
-		"servers": []any{
-			map[string]any{
-				"tag":  "default-dns",
-				"type": "local",
-			},
-		},
-	}
+	dnsConfig := buildEmbeddedDNSConfig(resolveDNSStrategyFor(e.dataDir, true))
 
 	boxConfig := map[string]any{
 		"log": map[string]any{
@@ -697,6 +760,26 @@ func (o *soutDynamicOutbound) ListenPacket(ctx context.Context, destination M.So
 	return dialer.ListenPacket(ctx, destination)
 }
 
+func (o *soutDynamicOutbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	dialer, resolved, err := o.endpointFor(ctx, destination)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if packetDialer, ok := dialer.(interface {
+		ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error)
+	}); ok {
+		return packetDialer.ListenPacketWithDestination(ctx, resolved)
+	}
+	pc, err := dialer.ListenPacket(ctx, resolved)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if destination.IsDomain() && resolved.IsIP() {
+		return pc, resolved.Addr, nil
+	}
+	return pc, netip.Addr{}, nil
+}
+
 func buildOutboundBoxRouteRules(endpointInboundTags []any, socksRules []any) []any {
 	rules := make([]any, 0, len(socksRules)+2)
 	if len(endpointInboundTags) > 0 {
@@ -750,6 +833,8 @@ func (o *soutDynamicOutbound) endpointFor(ctx context.Context, destination M.Soc
 		route, found = o.engine.routes[metadata.Inbound]
 	}
 	outboundBox := o.engine.outboundBox
+	dataDir := o.engine.dataDir
+	lookupIP := o.engine.lookupIP
 	o.engine.mu.Unlock()
 
 	if route.block {
@@ -795,6 +880,13 @@ func (o *soutDynamicOutbound) endpointFor(ctx context.Context, destination M.Soc
 			}
 			route = embeddedRoute{endpoint: chainTag}
 		} else {
+			if destination.IsDomain() {
+				return &preferIPDirectDialer{
+					base:     N.SystemDialer,
+					strategy: resolveDNSStrategyFor(dataDir, false),
+					lookup:   lookupIP,
+				}, destination, nil
+			}
 			return N.SystemDialer, destination, nil
 		}
 	}
@@ -802,30 +894,11 @@ func (o *soutDynamicOutbound) endpointFor(ctx context.Context, destination M.Soc
 	if outboundBox != nil {
 		if endpoint, found := outboundBox.Endpoint().Get(route.endpoint); found {
 			isWG := strings.HasPrefix(route.endpoint, "soutwireguard")
-			if !isWG && destination.IsIPv6() {
-				return nil, destination, fmt.Errorf("当前出口不支持 IPv6，已安全阻断以防真实 IPv6 泄露")
+			resolved, err := resolveEndpointDestination(ctx, lookupIP, destination, isWG, resolveDNSStrategyFor(dataDir, false))
+			if err != nil {
+				return nil, destination, err
 			}
-			if destination.IsDomain() {
-				addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", destination.Fqdn)
-				if err != nil {
-					return nil, destination, err
-				}
-				var chosen netip.Addr
-				for _, address := range addresses {
-					if address.Is4() {
-						chosen = address
-						break
-					} else if isWG && address.Is6() && !chosen.IsValid() {
-						chosen = address
-					}
-				}
-				if chosen.IsValid() {
-					destination = M.SocksaddrFrom(chosen, destination.Port)
-				} else {
-					return nil, destination, fmt.Errorf("域名 %s 仅解析到 IPv6 且当前出口不支持 IPv6，已安全阻断以防真实 IPv6 泄露", destination.Fqdn)
-				}
-			}
-			return endpoint, destination, nil
+			return endpoint, resolved, nil
 		}
 	}
 
@@ -899,6 +972,193 @@ type socksFallbackDialer struct {
 	serverAddr string
 	username   string
 	password   string
+}
+
+func orderResolvedIPs(addresses []netip.Addr, strategy string) []netip.Addr {
+	if len(addresses) == 0 {
+		return nil
+	}
+	v4 := make([]netip.Addr, 0, len(addresses))
+	v6 := make([]netip.Addr, 0, len(addresses))
+	seen := make(map[netip.Addr]struct{}, len(addresses))
+	for _, raw := range addresses {
+		if !raw.IsValid() {
+			continue
+		}
+		addr := raw.Unmap()
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		if addr.Is4() {
+			v4 = append(v4, addr)
+		} else if addr.Is6() {
+			v6 = append(v6, addr)
+		}
+	}
+	ordered := make([]netip.Addr, 0, len(v4)+len(v6))
+	if strategy == dnsStrategyPreferIPv6 {
+		ordered = append(ordered, v6...)
+		ordered = append(ordered, v4...)
+	} else {
+		ordered = append(ordered, v4...)
+		ordered = append(ordered, v6...)
+	}
+	return ordered
+}
+
+func resolveDomainIPsByStrategy(ctx context.Context, lookup ipLookupFunc, fqdn, lookupNet, strategy string) ([]netip.Addr, error) {
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
+	if lookupNet == "" {
+		lookupNet = "ip"
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(fqdn), ".")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		addr := ip.Unmap()
+		if lookupNet == "ip4" && !addr.Is4() {
+			return nil, nil
+		}
+		if lookupNet == "ip6" && !addr.Is6() {
+			return nil, nil
+		}
+		return []netip.Addr{addr}, nil
+	}
+	addresses, err := lookup(ctx, lookupNet, fqdn)
+	if err != nil {
+		return nil, err
+	}
+	return orderResolvedIPs(addresses, strategy), nil
+}
+
+func resolveEndpointDestination(ctx context.Context, lookup ipLookupFunc, destination M.Socksaddr, isWG bool, strategy string) (M.Socksaddr, error) {
+	if !isWG {
+		if destination.IsIPv6() {
+			return destination, fmt.Errorf("当前出口不支持 IPv6，已安全阻断以防真实 IPv6 泄露")
+		}
+		if destination.IsDomain() {
+			host := strings.TrimSuffix(strings.TrimSpace(destination.Fqdn), ".")
+			if ip, err := netip.ParseAddr(host); err == nil {
+				addr := ip.Unmap()
+				if addr.Is6() {
+					return destination, fmt.Errorf("当前出口不支持 IPv6，已安全阻断以防真实 IPv6 泄露")
+				}
+				if addr.Is4() {
+					return M.SocksaddrFrom(addr, destination.Port), nil
+				}
+			}
+			addrs, err := resolveDomainIPsByStrategy(ctx, lookup, destination.Fqdn, "ip4", dnsStrategyPreferIPv4)
+			if err != nil {
+				return destination, fmt.Errorf("解析域名 %s 的 IPv4 地址失败（当前出口不支持 IPv6）: %w", destination.Fqdn, err)
+			}
+			for _, addr := range addrs {
+				if addr.Is4() {
+					return M.SocksaddrFrom(addr, destination.Port), nil
+				}
+			}
+			return destination, fmt.Errorf("域名 %s 无可用 IPv4 地址且当前出口不支持 IPv6，已安全阻断以防真实 IPv6 泄露", destination.Fqdn)
+		}
+		return destination, nil
+	}
+
+	if destination.IsDomain() {
+		addrs, err := resolveDomainIPsByStrategy(ctx, lookup, destination.Fqdn, "ip", strategy)
+		if err != nil {
+			return destination, err
+		}
+		if len(addrs) == 0 {
+			return destination, fmt.Errorf("域名 %s 未解析到可用 IP 地址", destination.Fqdn)
+		}
+		return M.SocksaddrFrom(addrs[0], destination.Port), nil
+	}
+	return destination, nil
+}
+
+// preferIPDirectDialer 为直连域名目标提供 IPv4/IPv6 优先解析与自动回退拨号。
+// 裸 IP、未指定地址及本地/私有地址直接透传给底层 SystemDialer。
+type preferIPDirectDialer struct {
+	base     N.Dialer
+	strategy string
+	lookup   ipLookupFunc
+}
+
+func (d *preferIPDirectDialer) baseDialer() N.Dialer {
+	if d != nil && d.base != nil {
+		return d.base
+	}
+	return N.SystemDialer
+}
+
+func (d *preferIPDirectDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	base := d.baseDialer()
+	if !destination.IsValid() || !destination.IsDomain() || isLocalOrPrivateDestination(destination) {
+		return base.DialContext(ctx, network, destination)
+	}
+	lookupNet := "ip"
+	switch {
+	case strings.HasSuffix(network, "4"):
+		lookupNet = "ip4"
+	case strings.HasSuffix(network, "6"):
+		lookupNet = "ip6"
+	}
+	addrs, err := resolveDomainIPsByStrategy(ctx, d.lookup, destination.Fqdn, lookupNet, d.strategy)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("域名 %s 未解析到可用 IP 地址", destination.Fqdn)
+	}
+	var lastErr error
+	for _, addr := range addrs {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		conn, dialErr := base.DialContext(ctx, network, M.SocksaddrFrom(addr, destination.Port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+func (d *preferIPDirectDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	conn, _, err := d.ListenPacketWithDestination(ctx, destination)
+	return conn, err
+}
+
+func (d *preferIPDirectDialer) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	base := d.baseDialer()
+	if !destination.IsValid() || !destination.IsDomain() || isLocalOrPrivateDestination(destination) {
+		pc, err := base.ListenPacket(ctx, destination)
+		return pc, netip.Addr{}, err
+	}
+	addrs, err := resolveDomainIPsByStrategy(ctx, d.lookup, destination.Fqdn, "ip", d.strategy)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if len(addrs) == 0 {
+		return nil, netip.Addr{}, fmt.Errorf("域名 %s 未解析到可用 IP 地址", destination.Fqdn)
+	}
+	var lastErr error
+	for _, addr := range addrs {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, netip.Addr{}, lastErr
+			}
+			return nil, netip.Addr{}, ctx.Err()
+		}
+		pc, listenErr := base.ListenPacket(ctx, M.SocksaddrFrom(addr, destination.Port))
+		if listenErr == nil {
+			return pc, addr, nil
+		}
+		lastErr = listenErr
+	}
+	return nil, netip.Addr{}, lastErr
 }
 
 func (d *socksFallbackDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

@@ -1404,6 +1404,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 	inbounds, _ := conf["inbounds"].([]any)
 	tuicTag := ""
 	hy2Tag := ""
+	tuicZeroRTT := true
 	for _, raw := range inbounds {
 		ib, ok := raw.(map[string]any)
 		if !ok {
@@ -1415,6 +1416,9 @@ func toolSingboxApplyTuicHy2(args []string) {
 		users, _ := ib["users"].([]any)
 		if t == "tuic" && tuicTag == "" {
 			tuicTag = tg
+			if zr, ok := ib["zero_rtt_handshake"].(bool); ok {
+				tuicZeroRTT = zr
+			}
 			if lp > 0 && tuicP <= 0 {
 				tuicP = int(lp)
 			}
@@ -1479,6 +1483,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 			},
 		},
 		"congestion_control": cc,
+		"zero_rtt_handshake": tuicZeroRTT,
 		"tls": map[string]any{
 			"enabled":          true,
 			"server_name":      certDom,
@@ -1514,7 +1519,11 @@ func toolSingboxApplyTuicHy2(args []string) {
 		_ = os.WriteFile(cfgPath, out, 0644)
 	}
 
-	addrsPath := "/var/lib/sout/singbox_inbound_addrs.json"
+	workDir := os.Getenv("WORK_DIR")
+	if workDir == "" {
+		workDir = "/var/lib/sout"
+	}
+	addrsPath := filepath.Join(workDir, "singbox_inbound_addrs.json")
 	var addrsData map[string]any
 	if data, err := os.ReadFile(addrsPath); err == nil {
 		_ = json.Unmarshal(data, &addrsData)
@@ -1533,12 +1542,12 @@ func toolSingboxApplyTuicHy2(args []string) {
 		v6Host = os.Getenv("PUBLIC_IPV6")
 	}
 	if v6Host == "" {
-		if d, err := os.ReadFile("/var/lib/sout/host_ipv6"); err == nil {
+		if d, err := os.ReadFile(filepath.Join(workDir, "host_ipv6")); err == nil {
 			v6Host = strings.TrimSpace(string(d))
 		}
 	}
 	if v4Host == "" {
-		if d, err := os.ReadFile("/var/lib/sout/host_ipv4"); err == nil {
+		if d, err := os.ReadFile(filepath.Join(workDir, "host_ipv4")); err == nil {
 			v4Host = strings.TrimSpace(string(d))
 		}
 	}
@@ -1612,7 +1621,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 		_ = os.WriteFile(addrsPath, out, 0644)
 	}
 
-	varsPath := "/var/lib/sout/.tuic_hy2_vars"
+	varsPath := filepath.Join(workDir, ".tuic_hy2_vars")
 	content := fmt.Sprintf("tuic_uuid='%s'\ntuic_pass='%s'\nhy2_pass='%s'\ntuic_port=%d\nhy2_port=%d\n",
 		tuicUUID, tuicPass, hy2Pass, tuicP, hy2P)
 	_ = os.WriteFile(varsPath, []byte(content), 0600)
@@ -2095,6 +2104,10 @@ func toolSUIApplyTuicHy2(args []string) {
 			if !strings.HasPrefix(tuicT, "tuic-") || len(tuicT) != 9 {
 				tuicT = fmt.Sprintf("tuic-%s", genRandSuffix())
 			}
+			tuicZeroRTT := true
+			if zr, ok := existingTuic["zero_rtt_handshake"].(bool); ok {
+				tuicZeroRTT = zr
+			}
 			tuicPayload := map[string]any{
 				"id":                 existingTuic["id"],
 				"type":               "tuic",
@@ -2103,6 +2116,7 @@ func toolSUIApplyTuicHy2(args []string) {
 				"listen":             "::",
 				"listen_port":        tuicPort,
 				"congestion_control": cc,
+				"zero_rtt_handshake": tuicZeroRTT,
 				"addrs":              tuicAddrs,
 			}
 			payBytes, _ := json.Marshal(tuicPayload)
@@ -2123,6 +2137,7 @@ func toolSUIApplyTuicHy2(args []string) {
 			"listen":             "::",
 			"listen_port":        tuicPort,
 			"congestion_control": cc,
+			"zero_rtt_handshake": true,
 			"addrs":              tuicAddrs,
 		}
 		payBytes, _ := json.Marshal(tuicPayload)

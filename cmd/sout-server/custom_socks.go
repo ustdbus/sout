@@ -1063,6 +1063,11 @@ func parseTuicURL(raw string) (*CustomNode, error) {
 		cc = "bbr"
 	}
 	insecure := q.Get("allow_insecure") == "1" || q.Get("insecure") == "1"
+	isTruthyParam := func(val string) bool {
+		v := strings.ToLower(strings.TrimSpace(val))
+		return v == "1" || v == "true"
+	}
+	zeroRTT := isTruthyParam(q.Get("reduce_rtt")) || isTruthyParam(q.Get("zero_rtt_handshake"))
 
 	remark, _ := url.QueryUnescape(u.Fragment)
 	if remark == "" {
@@ -1083,6 +1088,9 @@ func parseTuicURL(raw string) (*CustomNode, error) {
 			"alpn":        alpn,
 			"insecure":    insecure,
 		},
+	}
+	if zeroRTT {
+		cfgMap["zero_rtt_handshake"] = true
 	}
 	blob, _ := json.Marshal(cfgMap)
 

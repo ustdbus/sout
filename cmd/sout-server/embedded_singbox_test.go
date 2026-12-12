@@ -2,11 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	sbox "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	sbdialer "github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
@@ -88,15 +95,7 @@ func TestIsLocalOrPrivateDestination(t *testing.T) {
 
 func TestInboundBoxConfigRouteRules(t *testing.T) {
 	// 验证 rebuildInboundBoxLocked 中的 route 与 outbounds 配置能被 sing-box 正常解析
-	dnsConfig := map[string]any{
-		"strategy": "prefer_ipv6",
-		"servers": []any{
-			map[string]any{
-				"tag":  "default-dns",
-				"type": "local",
-			},
-		},
-	}
+	dnsConfig := buildEmbeddedDNSConfig(dnsStrategyPreferIPv4)
 
 	boxConfig := map[string]any{
 		"log": map[string]any{
@@ -397,4 +396,417 @@ func TestValidateInboundTLSFiles(t *testing.T) {
 	if validateInboundTLSFiles(tuicInvalid, "tuic-ww4f") {
 		t.Fatalf("inbound with missing cert file must be rejected to protect tunnel")
 	}
+}
+
+var (
+	_ N.Dialer                            = (*preferIPDirectDialer)(nil)
+	_ sbdialer.PacketDialerWithDestination = (*preferIPDirectDialer)(nil)
+	_ sbdialer.PacketDialerWithDestination = (*soutDynamicOutbound)(nil)
+)
+
+func TestResolveOutboundDNSStrategyForDir(t *testing.T) {
+	tests := []struct {
+		name        string
+		writeFile   bool
+		content     string
+		expected    string
+	}{
+		{name: "dual_stack defaults to prefer_ipv4", writeFile: true, content: "dual_stack\n", expected: dnsStrategyPreferIPv4},
+		{name: "ipv4_only defaults to prefer_ipv4", writeFile: true, content: "ipv4_only\n", expected: dnsStrategyPreferIPv4},
+		{name: "ipv6_only selects prefer_ipv6", writeFile: true, content: "ipv6_only\n", expected: dnsStrategyPreferIPv6},
+		{name: "ipv6_only trims spaces and case", writeFile: true, content: "  IPV6_ONLY \r\n", expected: dnsStrategyPreferIPv6},
+		{name: "missing file defaults to prefer_ipv4", writeFile: false, expected: dnsStrategyPreferIPv4},
+		{name: "empty file defaults to prefer_ipv4", writeFile: true, content: "   \n", expected: dnsStrategyPreferIPv4},
+		{name: "unknown value defaults to prefer_ipv4", writeFile: true, content: "weird_mode\n", expected: dnsStrategyPreferIPv4},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.writeFile {
+				if err := os.WriteFile(filepath.Join(dir, "network_mode"), []byte(tc.content), 0600); err != nil {
+					t.Fatalf("write network_mode failed: %v", err)
+				}
+			}
+			got := resolveOutboundDNSStrategyForDir(dir)
+			if got != tc.expected {
+				t.Fatalf("resolveOutboundDNSStrategyForDir(%q) = %q, want %q", tc.content, got, tc.expected)
+			}
+		})
+	}
+
+	if got := resolveOutboundDNSStrategyForDir(""); got != dnsStrategyPreferIPv4 {
+		t.Fatalf("empty dir should default to %q, got %q", dnsStrategyPreferIPv4, got)
+	}
+
+	// 验证 buildEmbeddedDNSConfig 生成的两种策略均可被 sing-box 正常解析
+	engine, err := newEmbeddedEngine("127.0.0.1")
+	if err != nil {
+		t.Fatalf("newEmbeddedEngine failed: %v", err)
+	}
+	defer func() { _ = engine.close() }()
+
+	for _, strat := range []string{dnsStrategyPreferIPv4, dnsStrategyPreferIPv6} {
+		cfg := map[string]any{
+			"dns": buildEmbeddedDNSConfig(strat),
+			"outbounds": []any{
+				map[string]any{"type": "direct", "tag": "direct"},
+			},
+			"route": map[string]any{"final": "direct"},
+		}
+		opt, err := decodeSingBoxOptions[option.Options](engine.outboundCtx, cfg)
+		if err != nil {
+			t.Fatalf("decode dns config with strategy %q failed: %v", strat, err)
+		}
+		if opt.DNS == nil {
+			t.Fatalf("expected DNS options for strategy %q", strat)
+		}
+	}
+}
+
+type stubConn struct{}
+
+func (stubConn) Read([]byte) (int, error)         { return 0, nil }
+func (stubConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (stubConn) Close() error                     { return nil }
+func (stubConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (stubConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (stubConn) SetDeadline(time.Time) error      { return nil }
+func (stubConn) SetReadDeadline(time.Time) error  { return nil }
+func (stubConn) SetWriteDeadline(time.Time) error { return nil }
+
+type stubPacketConn struct{}
+
+func (stubPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, nil }
+func (stubPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return len(p), nil
+}
+func (stubPacketConn) Close() error                     { return nil }
+func (stubPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (stubPacketConn) SetDeadline(time.Time) error      { return nil }
+func (stubPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (stubPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+type mockDirectBaseDialer struct {
+	dialed   []M.Socksaddr
+	listened []M.Socksaddr
+	dialFn   func(network string, dst M.Socksaddr) (net.Conn, error)
+}
+
+func (m *mockDirectBaseDialer) DialContext(_ context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+	m.dialed = append(m.dialed, dst)
+	if m.dialFn != nil {
+		return m.dialFn(network, dst)
+	}
+	return stubConn{}, nil
+}
+
+func (m *mockDirectBaseDialer) ListenPacket(_ context.Context, dst M.Socksaddr) (net.PacketConn, error) {
+	m.listened = append(m.listened, dst)
+	return stubPacketConn{}, nil
+}
+
+func TestPreferIPDirectDialer(t *testing.T) {
+	v4A := netip.MustParseAddr("93.184.216.34")
+	v6A := netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")
+
+	t.Run("prefer_ipv4 dials IPv4 first on dual-stack domain", func(t *testing.T) {
+		base := &mockDirectBaseDialer{}
+		d := &preferIPDirectDialer{
+			base:     base,
+			strategy: dnsStrategyPreferIPv4,
+			lookup: func(_ context.Context, network, host string) ([]netip.Addr, error) {
+				if network != "ip" || host != "example.com" {
+					t.Fatalf("unexpected lookup(%q, %q)", network, host)
+				}
+				// 故意把 IPv6 放前面，验证仍优先选择 IPv4
+				return []netip.Addr{v6A, v4A}, nil
+			},
+		}
+		if _, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.com:443")); err != nil {
+			t.Fatalf("DialContext failed: %v", err)
+		}
+		if len(base.dialed) != 1 || base.dialed[0].Addr != v4A || base.dialed[0].Port != 443 {
+			t.Fatalf("expected single IPv4 dial to %s:443, got %v", v4A, base.dialed)
+		}
+	})
+
+	t.Run("prefer_ipv4 falls back to IPv6 when IPv4 fails", func(t *testing.T) {
+		base := &mockDirectBaseDialer{
+			dialFn: func(_ string, dst M.Socksaddr) (net.Conn, error) {
+				if dst.IsIPv4() {
+					return nil, errors.New("ipv4 unreachable")
+				}
+				return stubConn{}, nil
+			},
+		}
+		d := &preferIPDirectDialer{
+			base:     base,
+			strategy: dnsStrategyPreferIPv4,
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{v6A, v4A}, nil
+			},
+		}
+		if _, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.com:443")); err != nil {
+			t.Fatalf("expected fallback to IPv6 to succeed, got %v", err)
+		}
+		if len(base.dialed) != 2 || base.dialed[0].Addr != v4A || base.dialed[1].Addr != v6A {
+			t.Fatalf("expected dial order [IPv4, IPv6], got %v", base.dialed)
+		}
+	})
+
+	t.Run("prefer_ipv4 falls back to IPv6 for IPv6-only domain", func(t *testing.T) {
+		base := &mockDirectBaseDialer{}
+		d := &preferIPDirectDialer{
+			base:     base,
+			strategy: dnsStrategyPreferIPv4,
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{v6A}, nil
+			},
+		}
+		if _, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddr("ipv6only.example:443")); err != nil {
+			t.Fatalf("DialContext failed on IPv6-only domain: %v", err)
+		}
+		if len(base.dialed) != 1 || base.dialed[0].Addr != v6A {
+			t.Fatalf("expected fallback dial to IPv6 %s, got %v", v6A, base.dialed)
+		}
+	})
+
+	t.Run("ipv6_only prefers IPv6 and falls back to IPv4", func(t *testing.T) {
+		base := &mockDirectBaseDialer{}
+		d := &preferIPDirectDialer{
+			base:     base,
+			strategy: dnsStrategyPreferIPv6,
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{v4A, v6A}, nil
+			},
+		}
+		if _, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.com:443")); err != nil {
+			t.Fatalf("DialContext failed: %v", err)
+		}
+		if len(base.dialed) != 1 || base.dialed[0].Addr != v6A {
+			t.Fatalf("expected IPv6 first in ipv6_only mode, got %v", base.dialed)
+		}
+
+		// 若仅有 IPv4，仍可回退 IPv4
+		baseV4Only := &mockDirectBaseDialer{}
+		dV4Only := &preferIPDirectDialer{
+			base:     baseV4Only,
+			strategy: dnsStrategyPreferIPv6,
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{v4A}, nil
+			},
+		}
+		if _, err := dV4Only.DialContext(context.Background(), "tcp", M.ParseSocksaddr("v4only.example:443")); err != nil {
+			t.Fatalf("DialContext fallback to IPv4 failed: %v", err)
+		}
+		if len(baseV4Only.dialed) != 1 || baseV4Only.dialed[0].Addr != v4A {
+			t.Fatalf("expected IPv4 fallback in ipv6_only mode, got %v", baseV4Only.dialed)
+		}
+	})
+
+	t.Run("raw IP, unspecified UDP and local targets passthrough without DNS lookup", func(t *testing.T) {
+		base := &mockDirectBaseDialer{}
+		lookupCalled := false
+		d := &preferIPDirectDialer{
+			base:     base,
+			strategy: dnsStrategyPreferIPv4,
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				lookupCalled = true
+				return nil, errors.New("should not resolve")
+			},
+		}
+
+		for _, addr := range []string{"1.1.1.1:443", "[2606:4700:4700::1111]:443", "localhost:8080", "127.0.0.1:8081"} {
+			if _, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddr(addr)); err != nil {
+				t.Fatalf("DialContext(%s) failed: %v", addr, err)
+			}
+		}
+		for _, udpDst := range []M.Socksaddr{M.ParseSocksaddr("0.0.0.0:0"), M.ParseSocksaddr("[::]:0"), M.ParseSocksaddr("1.1.1.1:53"), {}} {
+			_, resolvedAddr, err := d.ListenPacketWithDestination(context.Background(), udpDst)
+			if err != nil {
+				t.Fatalf("ListenPacketWithDestination(%v) failed: %v", udpDst, err)
+			}
+			if resolvedAddr.IsValid() {
+				t.Fatalf("expected empty resolvedAddr for passthrough UDP destination %v, got %v", udpDst, resolvedAddr)
+			}
+		}
+		if lookupCalled {
+			t.Fatalf("expected zero DNS lookups for raw IP/local/unspecified destinations")
+		}
+	})
+
+	t.Run("ListenPacketWithDestination resolves UDP domain by strategy", func(t *testing.T) {
+		base := &mockDirectBaseDialer{}
+		d := &preferIPDirectDialer{
+			base:     base,
+			strategy: dnsStrategyPreferIPv4,
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{v6A, v4A}, nil
+			},
+		}
+		_, addr, err := d.ListenPacketWithDestination(context.Background(), M.ParseSocksaddr("quic.example:443"))
+		if err != nil {
+			t.Fatalf("ListenPacketWithDestination failed: %v", err)
+		}
+		if addr != v4A {
+			t.Fatalf("expected resolved UDP IPv4 %s, got %s", v4A, addr)
+		}
+		if len(base.listened) != 1 || base.listened[0].Addr != v4A || base.listened[0].Port != 443 {
+			t.Fatalf("expected base ListenPacket with %s:443, got %v", v4A, base.listened)
+		}
+	})
+
+	t.Run("endpointFor returns preferIPDirectDialer for direct domains and SystemDialer for raw IPs and cf-tunnel-in", func(t *testing.T) {
+		engine, err := newEmbeddedEngine("127.0.0.1")
+		if err != nil {
+			t.Fatalf("newEmbeddedEngine failed: %v", err)
+		}
+		defer func() { _ = engine.close() }()
+
+		dualDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dualDir, "network_mode"), []byte("dual_stack\n"), 0600)
+		engine.dataDir = dualDir
+
+		dyn := &soutDynamicOutbound{engine: engine}
+		ctx := adapter.WithContext(context.Background(), &adapter.InboundContext{Inbound: "vless-in"})
+
+		d, _, err := dyn.endpointFor(ctx, M.ParseSocksaddr("example.com:443"))
+		if err != nil {
+			t.Fatalf("endpointFor direct domain failed: %v", err)
+		}
+		pd, ok := d.(*preferIPDirectDialer)
+		if !ok {
+			t.Fatalf("expected *preferIPDirectDialer for direct domain, got %T", d)
+		}
+		if pd.strategy != dnsStrategyPreferIPv4 {
+			t.Fatalf("expected strategy %q in dual_stack, got %q", dnsStrategyPreferIPv4, pd.strategy)
+		}
+
+		// 切换到 ipv6_only 目录
+		v6Dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(v6Dir, "network_mode"), []byte("ipv6_only\n"), 0600)
+		engine.dataDir = v6Dir
+		d6, _, err := dyn.endpointFor(ctx, M.ParseSocksaddr("example.com:443"))
+		if err != nil {
+			t.Fatalf("endpointFor ipv6_only direct domain failed: %v", err)
+		}
+		pd6, ok := d6.(*preferIPDirectDialer)
+		if !ok || pd6.strategy != dnsStrategyPreferIPv6 {
+			t.Fatalf("expected *preferIPDirectDialer with prefer_ipv6, got %T (%+v)", d6, d6)
+		}
+
+		// 裸 IP、localhost 和 cf-tunnel-in 保持 SystemDialer 直接透传
+		for _, dst := range []string{"1.1.1.1:443", "[2606:4700:4700::1111]:443", "localhost:8080"} {
+			gotD, _, err := dyn.endpointFor(ctx, M.ParseSocksaddr(dst))
+			if err != nil || gotD != N.SystemDialer {
+				t.Fatalf("expected SystemDialer for %s, got %T err=%v", dst, gotD, err)
+			}
+		}
+		cfCtx := adapter.WithContext(context.Background(), &adapter.InboundContext{Inbound: "cf-tunnel-in"})
+		if gotD, _, err := dyn.endpointFor(cfCtx, M.ParseSocksaddr("example.com:443")); err != nil || gotD != N.SystemDialer {
+			t.Fatalf("expected cf-tunnel-in to always passthrough SystemDialer, got %T err=%v", gotD, err)
+		}
+	})
+}
+
+func TestResolveEndpointDestinationOpenVPNAndWireGuard(t *testing.T) {
+	v4 := netip.MustParseAddr("1.2.3.4")
+	v6 := netip.MustParseAddr("2606:4700:4700::1111")
+
+	t.Run("OpenVPN queries ip4 only and resolves A record", func(t *testing.T) {
+		var queriedNet string
+		lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {
+			queriedNet = network
+			if host != "dual.example.com" {
+				t.Fatalf("unexpected host %q", host)
+			}
+			return []netip.Addr{v4}, nil
+		}
+		dst, err := resolveEndpointDestination(context.Background(), lookup, M.ParseSocksaddr("dual.example.com:443"), false, dnsStrategyPreferIPv4)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if queriedNet != "ip4" {
+			t.Fatalf("OpenVPN must query ip4 only, got %q", queriedNet)
+		}
+		if !dst.IsIPv4() || dst.Addr != v4 || dst.Port != 443 {
+			t.Fatalf("expected %s:443, got %s", v4, dst)
+		}
+	})
+
+	t.Run("OpenVPN returns clear error when no IPv4 available", func(t *testing.T) {
+		lookupEmpty := func(_ context.Context, network, _ string) ([]netip.Addr, error) {
+			if network != "ip4" {
+				t.Fatalf("expected ip4 query, got %q", network)
+			}
+			return nil, nil
+		}
+		_, err := resolveEndpointDestination(context.Background(), lookupEmpty, M.ParseSocksaddr("ipv6only.example.com:443"), false, dnsStrategyPreferIPv4)
+		if err == nil || !strings.Contains(err.Error(), "IPv4") {
+			t.Fatalf("expected clear IPv4 error when no A record, got %v", err)
+		}
+
+		lookupErr := func(_ context.Context, network, _ string) ([]netip.Addr, error) {
+			if network != "ip4" {
+				t.Fatalf("expected ip4 query, got %q", network)
+			}
+			return nil, errors.New("no such host")
+		}
+		_, err = resolveEndpointDestination(context.Background(), lookupErr, M.ParseSocksaddr("ipv6only.example.com:443"), false, dnsStrategyPreferIPv4)
+		if err == nil || !strings.Contains(err.Error(), "IPv4") {
+			t.Fatalf("expected wrapped IPv4 lookup error, got %v", err)
+		}
+	})
+
+	t.Run("OpenVPN blocks raw IPv6 without DNS lookup", func(t *testing.T) {
+		called := false
+		lookup := func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			called = true
+			return nil, nil
+		}
+		_, err := resolveEndpointDestination(context.Background(), lookup, M.ParseSocksaddr("[2606:4700:4700::1111]:443"), false, dnsStrategyPreferIPv4)
+		if err == nil || !strings.Contains(err.Error(), "IPv6") {
+			t.Fatalf("expected raw IPv6 to be blocked on OpenVPN, got %v", err)
+		}
+		if called {
+			t.Fatalf("should not invoke DNS lookup for raw IPv6")
+		}
+	})
+
+	t.Run("WireGuard keeps dual-stack with strategy preference and fallback", func(t *testing.T) {
+		var queriedNet string
+		dualLookup := func(_ context.Context, network, _ string) ([]netip.Addr, error) {
+			queriedNet = network
+			return []netip.Addr{v6, v4}, nil
+		}
+
+		// prefer_ipv4 -> 选 IPv4
+		dst, err := resolveEndpointDestination(context.Background(), dualLookup, M.ParseSocksaddr("dual.example.com:443"), true, dnsStrategyPreferIPv4)
+		if err != nil || queriedNet != "ip" || dst.Addr != v4 {
+			t.Fatalf("WireGuard prefer_ipv4 expected %s via ip lookup, got dst=%s net=%q err=%v", v4, dst, queriedNet, err)
+		}
+
+		// prefer_ipv4 + 纯 IPv6 域名 -> 回退 IPv6
+		v6OnlyLookup := func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{v6}, nil
+		}
+		dst, err = resolveEndpointDestination(context.Background(), v6OnlyLookup, M.ParseSocksaddr("v6only.example.com:443"), true, dnsStrategyPreferIPv4)
+		if err != nil || dst.Addr != v6 {
+			t.Fatalf("WireGuard prefer_ipv4 IPv6-only fallback expected %s, got dst=%s err=%v", v6, dst, err)
+		}
+
+		// ipv6_only (prefer_ipv6) -> 优先选 IPv6
+		dst, err = resolveEndpointDestination(context.Background(), dualLookup, M.ParseSocksaddr("dual.example.com:443"), true, dnsStrategyPreferIPv6)
+		if err != nil || dst.Addr != v6 {
+			t.Fatalf("WireGuard prefer_ipv6 expected %s, got dst=%s err=%v", v6, dst, err)
+		}
+
+		// WireGuard 允许裸 IPv6 直通
+		rawV6 := M.ParseSocksaddr("[2606:4700:4700::1111]:443")
+		dst, err = resolveEndpointDestination(context.Background(), nil, rawV6, true, dnsStrategyPreferIPv4)
+		if err != nil || dst != rawV6 {
+			t.Fatalf("WireGuard should allow raw IPv6, got dst=%s err=%v", dst, err)
+		}
+	})
 }

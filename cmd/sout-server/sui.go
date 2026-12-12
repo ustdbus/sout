@@ -2716,6 +2716,7 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 			Flow string `json:"flow"`
 		} `json:"users"`
 		CongestionControl string `json:"congestion_control"`
+		ZeroRTTHandshake  bool   `json:"zero_rtt_handshake"`
 	}
 	if err := json.Unmarshal(outJsonBytes, &out); err != nil {
 		return nil
@@ -3022,6 +3023,9 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 			}
 			if out.CongestionControl != "" {
 				v.Set("congestion_control", out.CongestionControl)
+			}
+			if out.ZeroRTTHandshake {
+				v.Set("reduce_rtt", "1")
 			}
 			links = append(links, fmt.Sprintf("tuic://%s:%s@%s:%d?%s#%s", uuidStr, passStr, formatURLHost(targetHost), port, v.Encode(), url.PathEscape(remark)))
 

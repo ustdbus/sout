@@ -653,6 +653,34 @@ func ensureSingBoxRouteRules(rules []any, endpointTags []string, activeInboundTa
 	return append(header, rest...)
 }
 
+// ensureTuicZeroRTTHandshake 为缺失 zero_rtt_handshake 字段的既有 TUIC 入站补齐 true；
+// 若用户已显式配置（包括设为 false），则严格保留原值，且保持幂等不破坏任何已有字段。
+func ensureTuicZeroRTTHandshake(cfg map[string]any) bool {
+	if cfg == nil {
+		return false
+	}
+	inboundsRaw, ok := cfg["inbounds"].([]any)
+	if !ok || len(inboundsRaw) == 0 {
+		return false
+	}
+	changed := false
+	for _, ibRaw := range inboundsRaw {
+		ibMap, ok := ibRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := ibMap["type"].(string)
+		if !strings.EqualFold(strings.TrimSpace(typ), "tuic") {
+			continue
+		}
+		if v, exists := ibMap["zero_rtt_handshake"]; !exists || v == nil {
+			ibMap["zero_rtt_handshake"] = true
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (sb *SingBox) loadConfig() (map[string]any, error) {
 	data, err := os.ReadFile(sb.configPath)
 	if err != nil {
@@ -660,6 +688,7 @@ func (sb *SingBox) loadConfig() (map[string]any, error) {
 		if oldData, err2 := os.ReadFile("/etc/sing-box/config.json"); err2 == nil {
 			var cfg map[string]any
 			if json.Unmarshal(oldData, &cfg) == nil {
+				ensureTuicZeroRTTHandshake(cfg)
 				_ = sb.saveConfig(cfg)
 				return cfg, nil
 			}
@@ -675,6 +704,9 @@ func (sb *SingBox) loadConfig() (map[string]any, error) {
 		changed = true
 	}
 	if sb.cleanupAndMigrateLegacyClients(cfg) {
+		changed = true
+	}
+	if ensureTuicZeroRTTHandshake(cfg) {
 		changed = true
 	}
 	if changed {
@@ -705,6 +737,7 @@ func (sb *SingBox) syncToEmbedded(cfg map[string]any) error {
 	}
 
 	sb.cleanupAndMigrateLegacyClients(cfg)
+	ensureTuicZeroRTTHandshake(cfg)
 
 	inboundsRaw, _ := cfg["inbounds"].([]any)
 	var inboundsToSync []map[string]any
@@ -1651,8 +1684,17 @@ func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, u
 					targetHost = connIP
 				}
 			}
-			link := fmt.Sprintf("tuic://%s@%s:%d?congestion_control=bbr&alpn=%s&sni=%s&allow_insecure=%s#%s",
-				authPart, formatURLHost(targetHost), connectPort, tuicALPN, url.PathEscape(targetSNI), itemInsecure, url.PathEscape(remark))
+			tuicCC := "bbr"
+			if ccVal, ok := ibMap["congestion_control"].(string); ok && strings.TrimSpace(ccVal) != "" {
+				tuicCC = strings.TrimSpace(ccVal)
+			}
+			tuicQuery := fmt.Sprintf("congestion_control=%s&alpn=%s&sni=%s&allow_insecure=%s",
+				url.QueryEscape(tuicCC), url.QueryEscape(tuicALPN), url.PathEscape(targetSNI), itemInsecure)
+			if zeroRTT, ok := ibMap["zero_rtt_handshake"].(bool); ok && zeroRTT {
+				tuicQuery += "&reduce_rtt=1"
+			}
+			link := fmt.Sprintf("tuic://%s@%s:%d?%s#%s",
+				authPart, formatURLHost(targetHost), connectPort, tuicQuery, url.PathEscape(remark))
 			links = append(links, link)
 
 		case "hysteria2", "hy2":
@@ -2510,6 +2552,7 @@ func (sb *SingBox) CreateInbound(spec NewInboundSpec, tunnels []*Tunnel) (*Creat
 
 	if spec.Protocol == "tuic" {
 		newIb["congestion_control"] = "bbr"
+		newIb["zero_rtt_handshake"] = true
 	} else if spec.Protocol == "hysteria2" {
 		newIb["ignore_client_bandwidth"] = true
 	}
