@@ -3849,10 +3849,7 @@ async function openAddNodePresetModal() {
 
     const cdnDomInput = $('#presetCdnTlsDomain');
     if (cdnDomInput) {
-      const refDom = (info.domain || '').trim();
-      cdnDomInput.placeholder = (refDom && !refDom.endsWith('.trycloudflare.com'))
-        ? ('例如 ' + refDom)
-        : '例如 cdn.example.com';
+      cdnDomInput.placeholder = '例如 cdn.example.com';
     }
 
     const certRow = $('#tuicLocalCertRow');
