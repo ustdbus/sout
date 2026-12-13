@@ -2688,8 +2688,9 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 		ListenPort int    `json:"listen_port"`
 		Tag        string `json:"tag"`
 		TLS        struct {
-			Enabled    bool   `json:"enabled"`
-			ServerName string `json:"server_name"`
+			Enabled    bool     `json:"enabled"`
+			ServerName string   `json:"server_name"`
+			ALPN       []string `json:"alpn"`
 			Reality    struct {
 				Enabled   bool   `json:"enabled"`
 				PublicKey string `json:"public_key"`
@@ -2725,7 +2726,13 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 	if out.Type == "" {
 		out.Type = "vless"
 	}
-	if !out.TLS.Enabled && (out.ServerPort == 443 || strings.Contains(tag, "tls") || strings.Contains(tag, "cdn")) {
+	serverTLSEnabled := out.TLS.Enabled
+	tagLower := strings.ToLower(tag)
+	outTagLower := strings.ToLower(out.Tag)
+	isCdnTLS := !out.TLS.Reality.Enabled && strings.ToLower(out.Type) == "vless" &&
+		(strings.Contains(tagLower, "cdn") || strings.Contains(outTagLower, "cdn") || (out.Transport.Type == "ws" && serverTLSEnabled))
+
+	if !out.TLS.Enabled && (out.ServerPort == 443 || strings.Contains(tagLower, "tls") || strings.Contains(tagLower, "cdn")) {
 		out.TLS.Enabled = true
 		if out.TLS.ServerName == "" {
 			out.TLS.ServerName = publicHost
@@ -2737,10 +2744,11 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 		ServerPort int    `json:"server_port"`
 		Remark     string `json:"remark"`
 		TLS        struct {
-			Enabled    bool   `json:"enabled"`
-			ServerName string `json:"server_name"`
-			Insecure   bool   `json:"insecure"`
-			DisableSNI bool   `json:"disable_sni"`
+			Enabled    bool     `json:"enabled"`
+			ServerName string   `json:"server_name"`
+			ALPN       []string `json:"alpn"`
+			Insecure   bool     `json:"insecure"`
+			DisableSNI bool     `json:"disable_sni"`
 			UTLS       struct {
 				Enabled     bool   `json:"enabled"`
 				Fingerprint string `json:"fingerprint"`
@@ -2752,7 +2760,9 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 		_ = json.Unmarshal(addrsBytes, &addrs)
 	}
 
-	isArgo := (strings.Contains(out.Tag, "argo") || strings.Contains(tag, "argo")) || (out.Transport.Type == "ws" && (out.ServerPort == 0 || out.ListenPort > 0))
+	isArgo := !serverTLSEnabled && !isCdnTLS &&
+		((strings.Contains(outTagLower, "argo") || strings.Contains(tagLower, "argo")) ||
+			(out.Transport.Type == "ws" && (out.ServerPort == 0 || out.ListenPort > 0)))
 	tunnelHost := ""
 	if out.Transport.Headers != nil && out.Transport.Headers["Host"] != "" {
 		tunnelHost = out.Transport.Headers["Host"]
@@ -2797,7 +2807,7 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 
 	if len(addrs) == 0 {
 		serverHost := publicHost
-		if isArgo && tunnelHost != "" {
+		if (isArgo || isCdnTLS) && tunnelHost != "" {
 			serverHost = tunnelHost
 		}
 		if serverHost == "127.0.0.1" || serverHost == "localhost" || serverHost == "" {
@@ -2814,12 +2824,12 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 		if isArgo {
 			port = 443
 		}
-		// 隧道/Argo 场景回显域名；直连场景回显本机公网地址（IPv4/IPv6 有几个回显几个）
-		if isArgo && serverHost != "" && net.ParseIP(serverHost) == nil {
+		// 隧道/Argo 或 CDN-TLS 场景回显域名；直连场景回显本机公网地址（IPv4/IPv6 有几个回显几个）
+		if (isArgo || isCdnTLS) && serverHost != "" && net.ParseIP(serverHost) == nil {
 			addrs = append(addrs, AddrItem{
 				Server:     serverHost,
 				ServerPort: port,
-				Remark:     tag,
+				Remark:     "",
 			})
 		} else {
 			v4 := hostPublicIP()
@@ -2828,10 +2838,10 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 				v4 = serverHost
 			}
 			if v4 != "" {
-				addrs = append(addrs, AddrItem{Server: v4, ServerPort: port, Remark: tag})
+				addrs = append(addrs, AddrItem{Server: v4, ServerPort: port, Remark: ""})
 			}
 			if v6 != "" {
-				addrs = append(addrs, AddrItem{Server: v6, ServerPort: port, Remark: tag})
+				addrs = append(addrs, AddrItem{Server: v6, ServerPort: port, Remark: ""})
 			}
 		}
 	}
@@ -2850,8 +2860,15 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 	}
 
 	var links []string
+	defaultAddrPort := out.ServerPort
+	if defaultAddrPort <= 0 {
+		defaultAddrPort = out.ListenPort
+	}
+	if isArgo {
+		defaultAddrPort = 443
+	}
 	for _, rawAddr := range addrs {
-		cleaned := sanitizeNodeAddrItem(NodeAddrItem{Server: rawAddr.Server, ServerPort: rawAddr.ServerPort, Remark: rawAddr.Remark}, out.ServerPort)
+		cleaned := sanitizeNodeAddrItem(NodeAddrItem{Server: rawAddr.Server, ServerPort: rawAddr.ServerPort, Remark: rawAddr.Remark}, defaultAddrPort)
 		host := cleaned.Server
 		if host == "" {
 			host = publicHost
@@ -2876,6 +2893,9 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 		}
 
 		remark := baseRemark
+		if cleaned.Remark != "" && cleaned.Remark != baseRemark {
+			remark = fmt.Sprintf("%s - %s", baseRemark, cleaned.Remark)
+		}
 
 		switch strings.ToLower(out.Type) {
 		case "vless":
@@ -2932,13 +2952,13 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 			if out.Transport.ServiceName != "" {
 				v.Set("serviceName", out.Transport.ServiceName)
 			}
-			tlsEnabled := out.TLS.Enabled || rawAddr.TLS.Enabled || port == 443 || (isArgo && port != 80)
+			tlsEnabled := out.TLS.Enabled || rawAddr.TLS.Enabled || port == 443 || (isArgo && port != 80) || isCdnTLS
 			if tlsEnabled {
 				sniToUse := rawAddr.TLS.ServerName
 				if sniToUse == "" {
 					sniToUse = out.TLS.ServerName
 				}
-				if isArgo && tunnelHost != "" {
+				if (isArgo || isCdnTLS) && tunnelHost != "" {
 					if sniToUse == "" || net.ParseIP(sniToUse) != nil {
 						sniToUse = tunnelHost
 					}
@@ -2953,12 +2973,24 @@ func (s *SUI) buildLinksFromInbound(outJsonBytes, addrsBytes, clientConfigBytes 
 					v.Set("sid", out.TLS.Reality.ShortID)
 				} else {
 					v.Set("security", "tls")
-					if out.TLS.Insecure || rawAddr.TLS.Insecure {
+					if !isCdnTLS && (out.TLS.Insecure || rawAddr.TLS.Insecure) {
+						v.Set("allowInsecure", "1")
+					} else if isCdnTLS && rawAddr.TLS.Insecure {
 						v.Set("allowInsecure", "1")
 					}
 				}
 				if sniToUse != "" && !rawAddr.TLS.DisableSNI {
 					v.Set("sni", sniToUse)
+				}
+				alpnList := rawAddr.TLS.ALPN
+				if len(alpnList) == 0 {
+					alpnList = out.TLS.ALPN
+				}
+				if len(alpnList) == 0 && isCdnTLS {
+					alpnList = []string{"http/1.1"}
+				}
+				if len(alpnList) > 0 {
+					v.Set("alpn", strings.Join(alpnList, ","))
 				}
 				fp := out.TLS.UTLS.Fingerprint
 				if fp == "" {
@@ -3457,9 +3489,16 @@ func (s *SUI) InboundBranchLinks(inboundID int, clientID int, branchTag string, 
 						if inbType != "" && !strings.HasPrefix(item.URI, inbType+"://") {
 							continue
 						}
-						// 若为 argo 节点且链接缺少 security=tls 或 sni 或 host，视为残缺链接丢弃，由 buildLinksFromInbound 动态构建
-						if (strings.Contains(inbTag, "argo") || strings.Contains(baseInbTag, "argo")) && strings.HasPrefix(item.URI, "vless://") {
+						// 若为 argo 或 cdn-tls 节点且链接缺少必要 TLS 字段（或 cdn-tls 被注入 pcs= 自签证书 Pinning），视为残缺链接丢弃，由 buildLinksFromInbound 动态构建
+						inbTagLower := strings.ToLower(inbTag)
+						baseTagLower := strings.ToLower(baseInbTag)
+						if (strings.Contains(inbTagLower, "argo") || strings.Contains(baseTagLower, "argo")) && strings.HasPrefix(item.URI, "vless://") {
 							if !strings.Contains(item.URI, "security=tls") || !strings.Contains(item.URI, "sni=") || !strings.Contains(item.URI, "host=") {
+								continue
+							}
+						}
+						if (strings.Contains(inbTagLower, "cdn") || strings.Contains(baseTagLower, "cdn")) && strings.HasPrefix(item.URI, "vless://") {
+							if strings.Contains(item.URI, "pcs=") || !strings.Contains(item.URI, "security=tls") || !strings.Contains(item.URI, "sni=") || !strings.Contains(item.URI, "host=") {
 								continue
 							}
 						}
@@ -3503,8 +3542,15 @@ func (s *SUI) InboundBranchLinks(inboundID int, clientID int, branchTag string, 
 						if inbType != "" && !strings.HasPrefix(item.URI, inbType+"://") {
 							continue
 						}
-						if (strings.Contains(inbTag, "argo") || strings.Contains(baseInbTag, "argo")) && strings.HasPrefix(item.URI, "vless://") {
+						inbTagLower := strings.ToLower(inbTag)
+						baseTagLower := strings.ToLower(baseInbTag)
+						if (strings.Contains(inbTagLower, "argo") || strings.Contains(baseTagLower, "argo")) && strings.HasPrefix(item.URI, "vless://") {
 							if !strings.Contains(item.URI, "security=tls") || !strings.Contains(item.URI, "sni=") || !strings.Contains(item.URI, "host=") {
+								continue
+							}
+						}
+						if (strings.Contains(inbTagLower, "cdn") || strings.Contains(baseTagLower, "cdn")) && strings.HasPrefix(item.URI, "vless://") {
+							if strings.Contains(item.URI, "pcs=") || !strings.Contains(item.URI, "security=tls") || !strings.Contains(item.URI, "sni=") || !strings.Contains(item.URI, "host=") {
 								continue
 							}
 						}
@@ -3638,12 +3684,18 @@ func (s *SUI) NodeDetail(id int) (*NodeDetailInfo, error) {
 		if len(row.Addrs) > 0 {
 			_ = json.Unmarshal(row.Addrs, &addrs)
 		}
+		rowTagLower := strings.ToLower(row.Tag)
+		rowTypeLower := strings.ToLower(row.Type)
+		rowIsReality := strings.Contains(rowTagLower, "reality")
+		rowIsCdnTLS := !rowIsReality && rowTypeLower == "vless" && strings.Contains(rowTagLower, "cdn")
 		return &NodeDetailInfo{
 			ID:         row.ID,
 			Name:       row.Tag,
 			Protocol:   strings.ToUpper(row.Type),
 			Listen:     listen,
 			ListenPort: listenPort,
+			IsReality:  rowIsReality,
+			IsCdnTLS:   rowIsCdnTLS,
 			Addrs:      addrs,
 		}, nil
 	}
@@ -3771,8 +3823,98 @@ func (s *SUI) NodeDetail(id int) (*NodeDetailInfo, error) {
 		}
 	}
 
-	// s-ui 直连公网节点网络模式自适应与双栈自动补全
-	if listenPort > 0 && listen != "127.0.0.1" && typ != "cloudflared" && tag != "cf-tunnel-in" {
+	certDom := ""
+	certFile := ""
+	keyFile := ""
+	certType := ""
+	isTuicHy2 := false
+	isReality := false
+	isWS := false
+	typLower := strings.ToLower(typ)
+	tagLower := strings.ToLower(tag)
+	if typLower == "tuic" || typLower == "hysteria2" || typLower == "hy2" ||
+		strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
+		isTuicHy2 = true
+	}
+	if strings.Contains(tagLower, "reality") {
+		isReality = true
+	}
+	if tr, ok := inb["transport"].(map[string]any); ok && tr != nil {
+		if tp, _ := tr["type"].(string); strings.ToLower(tp) == "ws" {
+			isWS = true
+		}
+		if hdrs, ok := tr["headers"].(map[string]any); ok && hdrs != nil {
+			if h, ok := hdrs["Host"].(string); ok && h != "" && sni == "" {
+				sni = h
+			}
+		}
+	}
+	if !isWS && outJSON != nil {
+		if tr, ok := outJSON["transport"].(map[string]any); ok && tr != nil {
+			if tp, _ := tr["type"].(string); strings.ToLower(tp) == "ws" {
+				isWS = true
+			}
+		}
+	}
+
+	if tlsID > 0 {
+		tlsResp, _ := suiAPICall(s.APIRoot(), s.APIToken(), "GET", "tls", nil)
+		if tlsResp != nil {
+			if obj, ok := tlsResp["obj"].(map[string]any); ok {
+				if list, ok := obj["tls"].([]any); ok {
+					for _, item := range list {
+						if m, ok := item.(map[string]any); ok {
+							if tId, _ := m["id"].(float64); int(tId) == tlsID {
+								tplName, _ := m["name"].(string)
+								certDom = strings.TrimPrefix(tplName, "cdn-tls-")
+								if strings.Contains(strings.ToLower(tplName), "reality") {
+									isReality = true
+								}
+								if srv, ok := m["server"].(map[string]any); ok {
+									if rMap, ok := srv["reality"].(map[string]any); ok && rMap != nil {
+										if rEn, _ := rMap["enabled"].(bool); rEn {
+											isReality = true
+										}
+									}
+									if cp, ok := srv["certificate_path"].(string); ok && cp != "" {
+										certFile = cp
+										if strings.Contains(cp, "/home/ssc/") {
+											certType = "self_signed"
+										} else if strings.Contains(cp, "/home/acme/") {
+											certType = "acme"
+										} else {
+											certType = "custom"
+										}
+									}
+									if kp, ok := srv["key_path"].(string); ok && kp != "" {
+										keyFile = kp
+									}
+									if sn, ok := srv["server_name"].(string); ok && sn != "" {
+										certDom = sn
+									}
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if certDom == "" && sni != "" {
+		certDom = sni
+	}
+	isCdnTLS := !isReality && typLower == "vless" && (strings.Contains(tagLower, "cdn") || (isWS && tlsID > 0))
+	if isCdnTLS {
+		tlsEnabled = true
+		if sni == "" && certDom != "" {
+			sni = certDom
+		}
+		if len(allAddrs) == 0 && sni != "" && listenPort > 0 {
+			allAddrs = append(allAddrs, NodeAddrItem{Server: sni, ServerPort: listenPort})
+		}
+	} else if listenPort > 0 && listen != "127.0.0.1" && typ != "cloudflared" && tag != "cf-tunnel-in" {
+		// s-ui 直连公网节点网络模式自适应与双栈自动补全（排除 vless-cdn-tls）
 		mode := detectNetworkMode()
 		v4 := hostPublicIP()
 		v6 := hostPublicIPv6()
@@ -3797,55 +3939,6 @@ func (s *SUI) NodeDetail(id int) (*NodeDetailInfo, error) {
 		}
 	}
 
-	certDom := ""
-	certFile := ""
-	keyFile := ""
-	certType := ""
-	isTuicHy2 := false
-	typLower := strings.ToLower(typ)
-	tagLower := strings.ToLower(tag)
-	if typLower == "tuic" || typLower == "hysteria2" || typLower == "hy2" ||
-		strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
-		isTuicHy2 = true
-	}
-
-	if tlsID > 0 {
-		tlsResp, _ := suiAPICall(s.APIRoot(), s.APIToken(), "GET", "tls", nil)
-		if tlsResp != nil {
-			if obj, ok := tlsResp["obj"].(map[string]any); ok {
-				if list, ok := obj["tls"].([]any); ok {
-					for _, item := range list {
-						if m, ok := item.(map[string]any); ok {
-							if tId, _ := m["id"].(float64); int(tId) == tlsID {
-								certDom, _ = m["name"].(string)
-								if srv, ok := m["server"].(map[string]any); ok {
-									if cp, ok := srv["certificate_path"].(string); ok && cp != "" {
-										certFile = cp
-										if strings.Contains(cp, "/home/ssc/") {
-											certType = "self_signed"
-										} else if strings.Contains(cp, "/home/acme/") {
-											certType = "acme"
-										}
-									}
-									if kp, ok := srv["key_path"].(string); ok && kp != "" {
-										keyFile = kp
-									}
-									if sn, ok := srv["server_name"].(string); ok && sn != "" {
-										certDom = sn
-									}
-								}
-								break
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	if certDom == "" && sni != "" {
-		certDom = sni
-	}
-
 	return &NodeDetailInfo{
 		ID:             id,
 		Name:           tag,
@@ -3856,6 +3949,8 @@ func (s *SUI) NodeDetail(id int) (*NodeDetailInfo, error) {
 		SNI:            sni,
 		ServerHasTLS:   tlsID > 0,
 		IsTuicHy2:      isTuicHy2,
+		IsReality:      isReality,
+		IsCdnTLS:       isCdnTLS,
 		CertDomain:     certDom,
 		CertFile:       certFile,
 		KeyFile:        keyFile,
@@ -3872,15 +3967,39 @@ func (s *SUI) UpdateNodeConfig(id int, listen string, listenPort int, addrs []No
 	}
 	inbound := inbounds[0]
 
-	// 1. 读取原有 tls_id
+	// 1. 读取原有 tls_id 及判断是否 vless-cdn-tls 节点
 	var tlsID int
 	if tidVal, ok := inbound["tls_id"].(float64); ok {
 		tlsID = int(tidVal)
 	}
+	inbTag, _ := inbound["tag"].(string)
+	inbType, _ := inbound["type"].(string)
+	inbTagLower := strings.ToLower(inbTag)
+	inbTypeLower := strings.ToLower(inbType)
+	inbIsWS := false
+	if tr, ok := inbound["transport"].(map[string]any); ok && tr != nil {
+		if tp, _ := tr["type"].(string); strings.ToLower(tp) == "ws" {
+			inbIsWS = true
+		}
+	}
+	isCdnTLS := !strings.Contains(inbTagLower, "reality") && inbTypeLower == "vless" &&
+		(strings.Contains(inbTagLower, "cdn") || (inbIsWS && tlsID > 0))
 
 	serverName := strings.TrimSpace(sni)
 	var tlsMap map[string]any
-	if tlsID == 0 {
+	if isCdnTLS {
+		tlsMap = map[string]any{
+			"enabled":     true,
+			"insecure":    false,
+			"pinSHA256":   "",
+			"server_name": serverName,
+			"alpn":        []string{"http/1.1"},
+			"utls": map[string]any{
+				"enabled":     true,
+				"fingerprint": "chrome",
+			},
+		}
+	} else if tlsID == 0 {
 		if tlsEnabled {
 			tlsMap = map[string]any{
 				"enabled":     true,
@@ -3907,7 +4026,23 @@ func (s *SUI) UpdateNodeConfig(id int, listen string, listenPort int, addrs []No
 		if a.Remark != "" {
 			item["remark"] = a.Remark
 		}
-		if tlsID == 0 && tlsEnabled && tlsMap != nil {
+		if isCdnTLS {
+			targetSNI := serverName
+			if targetSNI == "" && net.ParseIP(srv) == nil && !strings.Contains(srv, ":") {
+				targetSNI = srv
+			}
+			item["tls"] = map[string]any{
+				"enabled":     true,
+				"insecure":    false,
+				"pinSHA256":   "",
+				"server_name": targetSNI,
+				"alpn":        []string{"http/1.1"},
+				"utls": map[string]any{
+					"enabled":     true,
+					"fingerprint": "chrome",
+				},
+			}
+		} else if tlsID == 0 && tlsEnabled && tlsMap != nil {
 			item["tls"] = tlsMap
 		}
 		addrsList = append(addrsList, item)
@@ -3923,7 +4058,7 @@ func (s *SUI) UpdateNodeConfig(id int, listen string, listenPort int, addrs []No
 	}
 
 	// 4. 如果包含 WebSocket 等 transport 且指定了 SNI，同步 headers.Host
-	if serverName != "" && tlsEnabled {
+	if serverName != "" && (tlsEnabled || isCdnTLS) {
 		if tr, ok := inbound["transport"].(map[string]any); ok {
 			if hdrs, ok := tr["headers"].(map[string]any); ok {
 				hdrs["Host"] = serverName

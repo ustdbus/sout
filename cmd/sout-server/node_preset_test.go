@@ -73,4 +73,7 @@ func TestNodePresetHelpers(t *testing.T) {
 	if existing["tuic_hy2"].Exists {
 		t.Errorf("期望 tuic_hy2 判定为不存在，但实际检测到存在")
 	}
+	if existing["vless_cdn_tls"].Exists {
+		t.Errorf("期望 vless_cdn_tls 判定为不存在，但实际检测到存在")
+	}
 }

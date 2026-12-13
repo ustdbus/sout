@@ -271,6 +271,11 @@ option{background:var(--surface-2);color:var(--text);padding:8px}
 .pool-tag{font-size:10px;padding:2px 6px;border-radius:3px;font-weight:600;display:inline-flex;align-items:center;gap:3px}
 .pool-tag.residential{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}
 .pool-tag.datacenter{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent-line)}
+.preset-tab-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:16px;width:100%;box-sizing:border-box}
+.preset-port-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center}
+.preset-port-chip{padding:2px 8px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;border-radius:4px;background:var(--surface-2);border:1px solid var(--line);color:var(--dim);cursor:pointer;line-height:1.4}
+.preset-port-chip:hover{border-color:var(--accent);color:var(--accent)}
+.preset-port-chip.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
 
 /* ── Cloudflare 隧道面板专属样式 ── */
 .tn-sheet{width:min(620px,100%);max-height:92vh}
@@ -706,6 +711,10 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
           <div style="margin-bottom:8px">
             <select id="editNodeCertSelect" style="width:100%;font-size:12px;padding:6px 8px;border-radius:4px;border:1px solid var(--line);background:var(--surface-2);color:var(--text)">
             </select>
+          </div>
+          <div id="serverCertSniBox" style="display:none;margin-bottom:8px;padding-top:8px;border-top:1px dashed var(--line)">
+            <span style="display:block;color:var(--dim);font-size:11px;margin-bottom:4px">CDN 域名 (Host / SNI)</span>
+            <input type="text" id="serverCertSniInput" placeholder="如 cdn.example.com" style="width:100%;font-size:12px;padding:6px 8px;border-radius:4px;border:1px solid var(--line);background:var(--surface-2);color:var(--text)">
           </div>
           <div id="serverCertPairHint" style="font-size:11px;color:var(--dim);line-height:1.4">
             💡 切换证书后将同步更新 TUIC 与 Hysteria2 节点的 TLS 证书与客户端配置
@@ -1299,16 +1308,19 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
         当前模式: <b id="presetBackendMode" style="color:var(--accent)">检测中...</b>
       </div>
 
-      <!-- 预设选项卡切换按钮 (3列等宽自适应占满) -->
-      <div style="display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:8px;margin-bottom:16px;width:100%;box-sizing:border-box">
-        <button class="preset-tab-btn active" id="tabBtnVlessReality" style="padding:10px 4px;text-align:center;border-radius:6px;border:1px solid var(--accent);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
+      <!-- 预设选项卡切换按钮 (2x2 响应式网格，保证标题与“已存在”徽章不挤压) -->
+      <div class="preset-tab-grid">
+        <button class="preset-tab-btn active" id="tabBtnVlessReality" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--accent);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
           <div id="tabTitleVlessReality" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">VLESS-Reality</div>
         </button>
-        <button class="preset-tab-btn" id="tabBtnVlessArgo" style="padding:10px 4px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
+        <button class="preset-tab-btn" id="tabBtnVlessArgo" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
           <div id="tabTitleVlessArgo" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">VLESS-Argo</div>
         </button>
-        <button class="preset-tab-btn" id="tabBtnTuicHy2" style="padding:10px 4px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
+        <button class="preset-tab-btn" id="tabBtnTuicHy2" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
           <div id="tabTitleTuicHy2" style="font-weight:600;font-size:12px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">TUIC / Hysteria2</div>
+        </button>
+        <button class="preset-tab-btn" id="tabBtnVlessCdnTls" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
+          <div id="tabTitleVlessCdnTls" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">vless-cdn-tls</div>
         </button>
       </div>
 
@@ -1419,6 +1431,81 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
         </div>
         <div style="display:flex;justify-content:flex-end">
           <button id="createPresetTuicHy2Btn" class="primary" style="padding:8px 20px">创建节点</button>
+        </div>
+      </div>
+
+      <!-- 内容卡片 4: vless-cdn-tls -->
+      <div id="tabContentVlessCdnTls" class="preset-tab-content" style="display:none">
+        <div style="background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:14px;font-size:12px;line-height:1.6">
+          <div style="font-weight:600;font-size:13px;color:var(--accent);margin-bottom:6px">vless-cdn-tls</div>
+          <div style="color:var(--dim);margin-bottom:10px">
+            VLESS + WebSocket + TLS 套 CDN 节点（适配 Cloudflare 等 CDN 代理回源，不随安装预设）。
+          </div>
+          <div id="presetCdnTlsExistAlert" style="display:none;background:rgba(210,153,34,0.15);border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:8px 12px;margin-bottom:10px;font-size:12px;line-height:1.5"></div>
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div>
+              <label style="display:block;font-weight:600;margin-bottom:4px">CDN 域名 (Host / SNI) <span style="color:var(--bad)">*</span>:</label>
+              <input id="presetCdnTlsDomain" type="text" placeholder="例如 cdn.example.com" style="width:100%;box-sizing:border-box">
+            </div>
+            <div>
+              <label style="display:block;font-weight:600;margin-bottom:4px">监听端口 (留空自动分配):</label>
+              <input id="presetCdnTlsPort" type="number" min="1" max="65535" placeholder="默认 2053" style="width:100%;box-sizing:border-box">
+              <div class="preset-port-chips" id="cdnTlsPortChips">
+                <span style="font-size:11px;color:var(--dim)">Cloudflare HTTPS 端口:</span>
+                <button type="button" class="preset-port-chip" data-cdn-port="443">443</button>
+                <button type="button" class="preset-port-chip" data-cdn-port="2053">2053</button>
+                <button type="button" class="preset-port-chip" data-cdn-port="2083">2083</button>
+                <button type="button" class="preset-port-chip" data-cdn-port="2087">2087</button>
+                <button type="button" class="preset-port-chip" data-cdn-port="2096">2096</button>
+                <button type="button" class="preset-port-chip" data-cdn-port="8443">8443</button>
+              </div>
+            </div>
+            <div>
+              <label style="display:block;font-weight:600;margin-bottom:4px">WebSocket 路径 (留空随机生成):</label>
+              <input id="presetCdnTlsPath" type="text" placeholder="留空自动随机，例如 /ws8a1b2c3d" style="width:100%;box-sizing:border-box">
+            </div>
+            <div>
+              <label style="display:block;font-weight:600;margin-bottom:6px">TLS 证书配置:</label>
+              <div style="display:flex;flex-direction:column;gap:8px">
+                <label id="cdnTlsLocalCertRow" style="display:none;align-items:center;gap:6px;cursor:pointer">
+                  <input type="radio" name="cdnTlsCertType" value="local_acme">
+                  <span>使用本地证书 (/home/acme/)</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="radio" name="cdnTlsCertType" value="self_signed" checked>
+                  <span>自动自签证书 (/home/ssc/)</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="radio" name="cdnTlsCertType" value="custom">
+                  <span>自定义证书路径 (如 Cloudflare Origin 证书)</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="cdnTlsLocalCertSelectBox" style="display:none;margin-top:2px">
+              <label style="display:block;font-weight:600;margin-bottom:4px">选择本地证书:</label>
+              <select id="cdnTlsLocalCertSelect" style="width:100%;box-sizing:border-box;background:var(--input-bg);color:var(--text);border:1px solid var(--line);padding:8px;border-radius:6px"></select>
+            </div>
+
+            <div id="cdnTlsCustomCertBox" style="display:none;margin-top:2px;flex-direction:column;gap:8px">
+              <div>
+                <label style="display:block;font-weight:600;margin-bottom:4px">证书文件路径 (fullchain.pem / origin.pem):</label>
+                <input id="cdnTlsCustomCertFile" type="text" placeholder="/etc/ssl/fullchain.pem" style="width:100%;box-sizing:border-box">
+              </div>
+              <div>
+                <label style="display:block;font-weight:600;margin-bottom:4px">私钥文件路径 (privkey.pem / origin.key):</label>
+                <input id="cdnTlsCustomKeyFile" type="text" placeholder="/etc/ssl/privkey.pem" style="width:100%;box-sizing:border-box">
+              </div>
+            </div>
+
+            <div style="background:var(--surface-2);border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:11px;color:var(--dim);line-height:1.55">
+              <div>• 本地受信任证书 / 自定义 Cloudflare Origin 证书 → Cloudflare SSL/TLS 模式选 <b style="color:var(--text)">Full (Strict)</b></div>
+              <div>• 自动自签证书 → Cloudflare SSL/TLS 模式选 <b style="color:var(--text)">Full</b>（非 Strict）；客户端校验 CDN 边缘证书，无需开启不安全跳过。</div>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button id="createPresetCdnTlsBtn" class="primary" style="padding:8px 20px">创建节点</button>
         </div>
       </div>
     </div>
@@ -1916,6 +2003,7 @@ async function poll(){
 }
 
 let editNodeTargetID = 0;
+let editNodeIsCdnTls = false;
 
 function setListenAddr(val){
   const realVal = (val === '127.0.0.1') ? '127.0.0.1' : '::';
@@ -1958,6 +2046,7 @@ document.addEventListener('click', async e => {
     const id = Number(editBtn.dataset.editNode);
     const name = editBtn.dataset.nodeName || '';
     editNodeTargetID = id;
+    editNodeIsCdnTls = false;
     $('#editNodeTitle').textContent = '修改节点 - ' + name;
     $('#nodeClientAddrsText').value = '';
     $('#clientTlsToggle').checked = false;
@@ -1969,6 +2058,8 @@ document.addEventListener('click', async e => {
     $('#clientTlsServerHint').style.display = 'none';
     $('#clientTlsBox').style.display = 'none';
     $('#clientSniInput').value = '';
+    $('#serverCertSniBox').style.display = 'none';
+    $('#serverCertSniInput').value = '';
     setListenAddr('::');
     openModal('editNodeModal');
 
@@ -1980,11 +2071,17 @@ document.addEventListener('click', async e => {
         
         const protoUpper = (detail.protocol || '').toUpperCase();
         const tagLower = (detail.name || '').toLowerCase();
-        const isReality = tagLower.includes('reality') || (detail.server_has_tls && protoUpper === 'VLESS');
-        const isServerCertNode = detail.is_tuic_hy2 || (!isReality && detail.server_has_tls && protoUpper !== 'VLESS');
+        const isCdnTls = (typeof detail.is_cdn_tls === 'boolean')
+          ? detail.is_cdn_tls
+          : (tagLower.includes('cdn') && !!detail.server_has_tls);
+        const isReality = (typeof detail.is_reality === 'boolean')
+          ? detail.is_reality
+          : (tagLower.includes('reality') && !tagLower.includes('cdn'));
+        const isServerCertNode = !!(detail.is_tuic_hy2 || isCdnTls || (!isReality && detail.server_has_tls && protoUpper !== 'VLESS'));
+        editNodeIsCdnTls = isCdnTls;
 
         if (isServerCertNode) {
-          // 服务端证书托管 (仅 TUIC / Hysteria2 等需要挂载证书的节点) -> 解锁并显示证书换绑卡片
+          // 服务端证书托管 (TUIC / Hysteria2 / vless-cdn-tls 等挂载证书的节点) -> 显示证书换绑卡片
           $('#normalClientTlsCard').style.display = 'none';
           $('#serverCertCard').style.display = 'block';
 
@@ -1992,15 +2089,18 @@ document.addEventListener('click', async e => {
           certSelect.innerHTML = '';
 
           const certs = detail.available_certs || [];
+          const hasDetailCertFile = !!(detail.cert_file && detail.cert_file.trim());
           let curCertMatched = false;
 
           certs.forEach(c => {
             const isSelf = c.type === 'self_signed';
             const opt = document.createElement('option');
+            const cCertPath = c.cert_file || c.cert_path || '';
+            const cKeyPath = c.key_file || c.key_path || '';
             const cVal = JSON.stringify({
               domain: c.domain,
-              cert_file: c.cert_file || c.cert_path,
-              key_file: c.key_file || c.key_path,
+              cert_file: cCertPath,
+              key_file: cKeyPath,
               cert_type: c.type
             });
             opt.value = cVal;
@@ -2008,31 +2108,48 @@ document.addEventListener('click', async e => {
             const daysLabel = c.days_left ? (' · 剩 ' + c.days_left + ' 天') : '';
             opt.textContent = typeLabel + ': ' + c.domain + daysLabel;
 
-            if (detail.cert_domain && (c.domain === detail.cert_domain || (detail.sni && c.domain === detail.sni))) {
+            const matchByFile = hasDetailCertFile && cCertPath && cCertPath === detail.cert_file;
+            const matchByDomain = !hasDetailCertFile && detail.cert_domain && (c.domain === detail.cert_domain || (detail.sni && c.domain === detail.sni));
+            if (!curCertMatched && (matchByFile || matchByDomain)) {
               opt.selected = true;
               curCertMatched = true;
             }
             certSelect.appendChild(opt);
           });
 
-          if (!curCertMatched && detail.cert_domain) {
+          if (!curCertMatched && (detail.cert_domain || detail.cert_file)) {
             const opt = document.createElement('option');
+            const curLabelDomain = detail.cert_domain || detail.sni || detail.cert_file;
             opt.value = JSON.stringify({
-              domain: detail.cert_domain,
+              domain: detail.cert_domain || detail.sni || '',
               cert_file: detail.cert_file || '',
               key_file: detail.key_file || '',
               cert_type: detail.cert_type || 'self_signed'
             });
-            opt.textContent = '当前正在使用: ' + detail.cert_domain + (detail.cert_type === 'self_signed' ? ' (自签)' : '');
+            const curTypeSuffix = detail.cert_type === 'self_signed' ? ' (自签)' : (detail.cert_type === 'custom' ? ' (自定义)' : '');
+            opt.textContent = '当前正在使用: ' + curLabelDomain + curTypeSuffix;
             opt.selected = true;
             certSelect.insertBefore(opt, certSelect.firstChild);
-          } else if (certs.length === 0 && !detail.cert_domain) {
+          } else if (certs.length === 0 && !detail.cert_domain && !detail.cert_file) {
             const opt = document.createElement('option');
             opt.value = '';
             opt.textContent = '暂无可用的 TLS 证书 (请先在证书面板申请)';
             opt.disabled = true;
             opt.selected = true;
             certSelect.appendChild(opt);
+          }
+
+          if (isCdnTls) {
+            $('#clientTlsToggle').checked = true;
+            $('#serverCertSniBox').style.display = 'block';
+            $('#serverCertSniInput').value = (detail.sni || (detail.cert_domain || '').replace(/^\*\./, '')).trim();
+            $('#serverCertPairHint').textContent = '💡 切换证书后将更新该 CDN 节点的服务端 TLS 证书；上方“连接”栏可填写 Cloudflare 优选 IP/域名。';
+          } else {
+            $('#serverCertSniBox').style.display = 'none';
+            $('#serverCertSniInput').value = '';
+            $('#serverCertPairHint').textContent = detail.is_tuic_hy2
+              ? '💡 切换证书后将同步更新 TUIC 与 Hysteria2 节点的 TLS 证书与客户端配置'
+              : '💡 切换证书后将更新当前节点的服务端 TLS 证书配置';
           }
 
           function updateBadge() {
@@ -2046,6 +2163,9 @@ document.addEventListener('click', async e => {
               if (obj.cert_type === 'self_signed') {
                 $('#serverCertTypeBadge').textContent = '自签 ECC';
                 $('#serverCertTypeBadge').style.color = 'var(--dim)';
+              } else if (obj.cert_type === 'custom') {
+                $('#serverCertTypeBadge').textContent = '自定义证书';
+                $('#serverCertTypeBadge').style.color = 'var(--accent)';
               } else {
                 $('#serverCertTypeBadge').textContent = 'CF 自动续期';
                 $('#serverCertTypeBadge').style.color = 'var(--ok)';
@@ -2054,6 +2174,14 @@ document.addEventListener('click', async e => {
           }
           certSelect.onchange = () => {
             updateBadge();
+            if (editNodeIsCdnTls && !$('#serverCertSniInput').value.trim()) {
+              try {
+                const obj = JSON.parse(certSelect.value || '{}');
+                if (obj.domain) {
+                  $('#serverCertSniInput').value = obj.domain.replace(/^\*\./, '');
+                }
+              } catch(e) {}
+            }
           };
           updateBadge();
 
@@ -2061,7 +2189,7 @@ document.addEventListener('click', async e => {
           $('#serverCertCard').style.display = 'none';
           $('#normalClientTlsCard').style.display = 'block';
 
-          if (isReality || detail.server_has_tls) {
+          if (isReality) {
             $('#clientTlsToggle').checked = true;
             $('#clientTlsToggle').disabled = true;
             $('#clientTlsLabel').style.cursor = 'not-allowed';
@@ -2070,6 +2198,16 @@ document.addEventListener('click', async e => {
             $('#clientTlsBadge').style.color = 'var(--accent)';
             $('#clientTlsServerHint').style.display = 'block';
             $('#clientTlsServerHint').textContent = '🔒 服务端已启用 Reality 伪装（' + (detail.sni || 'apple.com') + '），客户端自动继承免证书安全握手';
+            $('#clientTlsBox').style.display = 'none';
+          } else if (detail.server_has_tls) {
+            $('#clientTlsToggle').checked = true;
+            $('#clientTlsToggle').disabled = true;
+            $('#clientTlsLabel').style.cursor = 'not-allowed';
+            $('#clientTlsText').textContent = '客户端 TLS（服务端已启用 TLS）';
+            $('#clientTlsBadge').textContent = '服务端 TLS';
+            $('#clientTlsBadge').style.color = 'var(--accent)';
+            $('#clientTlsServerHint').style.display = 'block';
+            $('#clientTlsServerHint').textContent = '🔒 服务端已配置 TLS 证书模板，客户端自动继承加密连接（无需手动设置）';
             $('#clientTlsBox').style.display = 'none';
           } else {
             $('#clientTlsToggle').disabled = false;
@@ -2393,7 +2531,7 @@ $('#saveEditNodeBtn').onclick = async () => {
     parsedAddrs.push({ server, server_port: port, remark });
   }
 
-  const tlsEnabled = $('#clientTlsToggle').checked;
+  let tlsEnabled = $('#clientTlsToggle').checked;
   let sni = $('#clientSniInput').value.trim();
   let certDomain = '';
   let certFile = '';
@@ -2409,10 +2547,22 @@ $('#saveEditNodeBtn').onclick = async () => {
         certFile = cObj.cert_file || '';
         keyFile = cObj.key_file || '';
         certType = cObj.cert_type || '';
-        if (certDomain && !sni) {
-          sni = certDomain;
-        }
       } catch(e) {}
+    }
+    if (editNodeIsCdnTls) {
+      tlsEnabled = true;
+      const inputSni = $('#serverCertSniInput').value.trim();
+      if (inputSni && (inputSni.includes('*') || /\s/.test(inputSni))) {
+        toast('请填写具体 CDN 子域名（如 cdn.example.com），不能包含通配符 *', true);
+        return;
+      }
+      sni = inputSni || certDomain.replace(/^\*\./, '').trim();
+      if (sni && (sni.includes('*') || /\s/.test(sni))) {
+        toast('请填写具体 CDN 子域名（如 cdn.example.com），不能包含通配符 *', true);
+        return;
+      }
+    } else if (certDomain && !sni) {
+      sni = certDomain;
     }
   }
 
@@ -3618,10 +3768,57 @@ function openTunnelMigrationView(st) {
 }
 
 let curExistingNodes = {};
+let curCdnDefaultPort = 2053;
+let cdnTlsLastAutoDomain = '';
+
+function syncCdnTlsPortChips() {
+  const curPort = ($('#presetCdnTlsPort') ? $('#presetCdnTlsPort').value.trim() : '');
+  document.querySelectorAll('[data-cdn-port]').forEach(btn => {
+    btn.classList.toggle('active', curPort !== '' && btn.dataset.cdnPort === curPort);
+  });
+}
+
+function syncCdnTlsDomainFromLocalCert(allowReplaceAuto) {
+  const sel = $('#cdnTlsLocalCertSelect');
+  const domInput = $('#presetCdnTlsDomain');
+  if (!sel || !domInput || !sel.value) return;
+  const curVal = domInput.value.trim();
+  if (curVal && !(allowReplaceAuto && curVal === cdnTlsLastAutoDomain)) return;
+  try {
+    const cObj = JSON.parse(sel.value);
+    const d = (cObj.domain || '').trim().replace(/^\*\./, '');
+    if (d) {
+      domInput.value = d;
+      cdnTlsLastAutoDomain = d;
+    }
+  } catch(e) {}
+}
+
+function updateCdnTlsCertSections() {
+  const checked = document.querySelector('input[name="cdnTlsCertType"]:checked');
+  const val = checked ? checked.value : 'self_signed';
+  $('#cdnTlsLocalCertSelectBox').style.display = (val === 'local_acme') ? 'block' : 'none';
+  $('#cdnTlsCustomCertBox').style.display = (val === 'custom') ? 'flex' : 'none';
+  if (val === 'local_acme') {
+    syncCdnTlsDomainFromLocalCert(false);
+  }
+}
 
 async function openAddNodePresetModal() {
   openModal('addNodePresetModal');
   $('#presetBackendMode').textContent = '正在检测母机架构与引擎...';
+
+  // 重置 vless-cdn-tls 表单与状态，避免二次打开弹窗残留上次输入
+  if ($('#presetCdnTlsDomain')) $('#presetCdnTlsDomain').value = '';
+  if ($('#presetCdnTlsPort')) $('#presetCdnTlsPort').value = '';
+  if ($('#presetCdnTlsPath')) $('#presetCdnTlsPath').value = '';
+  if ($('#cdnTlsCustomCertFile')) $('#cdnTlsCustomCertFile').value = '';
+  if ($('#cdnTlsCustomKeyFile')) $('#cdnTlsCustomKeyFile').value = '';
+  cdnTlsLastAutoDomain = '';
+  const defaultCdnRadio = document.querySelector('input[name="cdnTlsCertType"][value="self_signed"]');
+  if (defaultCdnRadio) defaultCdnRadio.checked = true;
+  syncCdnTlsPortChips();
+  updateCdnTlsCertSections();
 
   try {
     const info = await api('/api/node/preset_info');
@@ -3643,20 +3840,55 @@ async function openAddNodePresetModal() {
       $('#presetArgoPath').value = info.ws_path;
     }
 
+    curCdnDefaultPort = (info.cdn_default_port && info.cdn_default_port > 0) ? info.cdn_default_port : 2053;
+    const cdnPortInput = $('#presetCdnTlsPort');
+    if (cdnPortInput) {
+      cdnPortInput.placeholder = '默认 ' + curCdnDefaultPort;
+    }
+    syncCdnTlsPortChips();
+
+    const cdnDomInput = $('#presetCdnTlsDomain');
+    if (cdnDomInput) {
+      const refDom = (info.domain || '').trim();
+      cdnDomInput.placeholder = (refDom && !refDom.endsWith('.trycloudflare.com'))
+        ? ('例如 ' + refDom)
+        : '例如 cdn.example.com';
+    }
+
     const certRow = $('#tuicLocalCertRow');
     const certSelect = $('#tuicLocalCertSelect');
+    const cdnCertRow = $('#cdnTlsLocalCertRow');
+    const cdnCertSelect = $('#cdnTlsLocalCertSelect');
     if (info.acme_certs && info.acme_certs.length > 0) {
       certRow.style.display = 'flex';
       certSelect.innerHTML = '';
+      if (cdnCertRow) cdnCertRow.style.display = 'flex';
+      if (cdnCertSelect) cdnCertSelect.innerHTML = '';
       info.acme_certs.forEach(c => {
+        const label = c.domain + ' (' + c.cert + ')';
+        const val = JSON.stringify(c);
         const opt = document.createElement('option');
-        opt.value = JSON.stringify(c);
-        opt.textContent = c.domain + ' (' + c.cert + ')';
+        opt.value = val;
+        opt.textContent = label;
         certSelect.appendChild(opt);
+        if (cdnCertSelect) {
+          const opt2 = document.createElement('option');
+          opt2.value = val;
+          opt2.textContent = label;
+          cdnCertSelect.appendChild(opt2);
+        }
       });
     } else {
       certRow.style.display = 'none';
+      if (cdnCertRow) cdnCertRow.style.display = 'none';
+      if (cdnCertSelect) cdnCertSelect.innerHTML = '';
+      const cdnChecked = document.querySelector('input[name="cdnTlsCertType"]:checked');
+      if (cdnChecked && cdnChecked.value === 'local_acme') {
+        const selfRadio = document.querySelector('input[name="cdnTlsCertType"][value="self_signed"]');
+        if (selfRadio) selfRadio.checked = true;
+      }
     }
+    updateCdnTlsCertSections();
 
     // 动态检测与展示已存在节点状态
     curExistingNodes = info.existing_nodes || {};
@@ -3729,6 +3961,31 @@ async function openAddNodePresetModal() {
       tBtn.style.opacity = '1';
       tBtn.style.cursor = 'pointer';
     }
+
+    // 4. vless-cdn-tls 判定
+    const cInfo = curExistingNodes.vless_cdn_tls || {};
+    const cEx = !!cInfo.exists;
+    const cBtn = $('#createPresetCdnTlsBtn');
+    const cAlert = $('#presetCdnTlsExistAlert');
+    const cTitle = $('#tabTitleVlessCdnTls');
+    if (cTitle) {
+      cTitle.innerHTML = '<span>vless-cdn-tls</span>' + (cEx ? ' <span style="font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(210,153,34,0.2);color:var(--warn);font-weight:normal;white-space:nowrap">已存在</span>' : '');
+    }
+    if (cEx) {
+      const cDetail = cInfo.detail || [cInfo.tag || '', cInfo.port ? ('端口 ' + cInfo.port) : ''].filter(Boolean).join(' · ');
+      cAlert.style.display = 'block';
+      cAlert.innerHTML = '⚠️ 已存在 vless-cdn-tls 节点' + (cDetail ? (' (' + esc(cDetail) + ')') : '') + '。如需重新创建，请先删除现有节点。';
+      cBtn.disabled = true;
+      cBtn.textContent = '已存在该节点';
+      cBtn.style.opacity = '0.6';
+      cBtn.style.cursor = 'not-allowed';
+    } else {
+      cAlert.style.display = 'none';
+      cBtn.disabled = false;
+      cBtn.textContent = '创建节点';
+      cBtn.style.opacity = '1';
+      cBtn.style.cursor = 'pointer';
+    }
   } catch(e) {
     $('#presetBackendMode').textContent = '检测失败: ' + e.message;
   }
@@ -3741,16 +3998,21 @@ function initAddNodePresetEvents() {
   const tabs = [
     { btn: $('#tabBtnVlessReality'), content: $('#tabContentVlessReality') },
     { btn: $('#tabBtnVlessArgo'), content: $('#tabContentVlessArgo') },
-    { btn: $('#tabBtnTuicHy2'), content: $('#tabContentTuicHy2') }
+    { btn: $('#tabBtnTuicHy2'), content: $('#tabContentTuicHy2') },
+    { btn: $('#tabBtnVlessCdnTls'), content: $('#tabContentVlessCdnTls') }
   ];
 
   tabs.forEach(t => {
     if (!t.btn) return;
     t.btn.onclick = () => {
       tabs.forEach(o => {
-        if (o.btn) o.btn.style.borderColor = 'var(--line)';
+        if (o.btn) {
+          o.btn.classList.remove('active');
+          o.btn.style.borderColor = 'var(--line)';
+        }
         if (o.content) o.content.style.display = 'none';
       });
+      t.btn.classList.add('active');
       t.btn.style.borderColor = 'var(--accent)';
       t.content.style.display = 'block';
     };
@@ -3769,6 +4031,29 @@ function initAddNodePresetEvents() {
       $('#tuicCustomCertBox').style.display = (val === 'custom') ? 'flex' : 'none';
     };
   });
+
+  document.querySelectorAll('input[name="cdnTlsCertType"]').forEach(r => {
+    r.onchange = () => updateCdnTlsCertSections();
+  });
+
+  const cdnLocalSel = $('#cdnTlsLocalCertSelect');
+  if (cdnLocalSel) {
+    cdnLocalSel.onchange = () => syncCdnTlsDomainFromLocalCert(true);
+  }
+
+  document.querySelectorAll('[data-cdn-port]').forEach(chip => {
+    chip.onclick = () => {
+      const portInput = $('#presetCdnTlsPort');
+      if (!portInput) return;
+      portInput.value = chip.dataset.cdnPort || '';
+      syncCdnTlsPortChips();
+    };
+  });
+
+  const cdnPortInput = $('#presetCdnTlsPort');
+  if (cdnPortInput) {
+    cdnPortInput.oninput = () => syncCdnTlsPortChips();
+  }
 
   // 1. 生成 Reality
   $('#createPresetRealityBtn').onclick = async () => {
@@ -3892,6 +4177,101 @@ function initAddNodePresetEvents() {
           preset: 'tuic_hy2',
           cert_type: certType,
           domain: domain,
+          cert_file: certFile,
+          key_file: keyFile
+        })
+      });
+      toast(res.message || '节点创建成功！');
+      closeModal('addNodePresetModal');
+      poll();
+    } catch(e) {
+      toast('创建失败: ' + e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  };
+
+  // 4. 生成 vless-cdn-tls
+  $('#createPresetCdnTlsBtn').onclick = async () => {
+    if (curExistingNodes.vless_cdn_tls && curExistingNodes.vless_cdn_tls.exists) {
+      toast('已存在 vless-cdn-tls 节点，如需重新创建请先删除旧节点。', true);
+      return;
+    }
+
+    const domain = $('#presetCdnTlsDomain').value.trim();
+    if (!domain || /\s/.test(domain)) {
+      toast('请填写有效的 CDN 域名 (Host / SNI)', true);
+      return;
+    }
+    if (domain.includes('*')) {
+      toast('请填写具体 CDN 子域名（如 cdn.example.com），不能包含通配符 *', true);
+      return;
+    }
+
+    const portRaw = $('#presetCdnTlsPort').value.trim();
+    let port = 0;
+    if (portRaw !== '') {
+      if (!/^\d+$/.test(portRaw)) {
+        toast('监听端口必须为 1-65535 的整数', true);
+        return;
+      }
+      port = parseInt(portRaw, 10);
+      if (port < 1 || port > 65535) {
+        toast('监听端口必须在 1-65535 之间', true);
+        return;
+      }
+    }
+
+    let wsPath = $('#presetCdnTlsPath').value.trim();
+    if (wsPath && !wsPath.startsWith('/')) {
+      wsPath = '/' + wsPath;
+    }
+
+    const checked = document.querySelector('input[name="cdnTlsCertType"]:checked');
+    const certType = checked ? checked.value : 'self_signed';
+    let certFile = '';
+    let keyFile = '';
+
+    if (certType === 'local_acme') {
+      const selVal = $('#cdnTlsLocalCertSelect').value;
+      if (!selVal) {
+        toast('请选择一个本地证书', true);
+        return;
+      }
+      try {
+        const cObj = JSON.parse(selVal);
+        certFile = cObj.cert || cObj.cert_file || '';
+        keyFile = cObj.key || cObj.key_file || '';
+      } catch(e) {}
+      if (!certFile || !keyFile) {
+        toast('所选本地证书缺少有效路径，请重新选择', true);
+        return;
+      }
+    } else if (certType === 'custom') {
+      certFile = $('#cdnTlsCustomCertFile').value.trim();
+      keyFile = $('#cdnTlsCustomKeyFile').value.trim();
+      if (!certFile || !keyFile) {
+        toast('请填写完整的证书文件路径与私钥文件路径', true);
+        return;
+      }
+    }
+
+    const btn = $('#createPresetCdnTlsBtn');
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '正在创建...';
+
+    try {
+      const res = await api('/api/node/create_preset', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          preset: 'vless_cdn_tls',
+          domain: domain,
+          port: port,
+          ws_path: wsPath,
+          cert_type: certType,
           cert_file: certFile,
           key_file: keyFile
         })

@@ -1498,6 +1498,78 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 			_ = updateTuicHy2Cert(workDir, certDomain, certFile, keyFile, isInsecure)
 			req.TLSEnabled = true
 			req.SNI = certDomain
+		} else if curDetail != nil && curDetail.IsCdnTLS {
+			// vless-cdn-tls 独立换绑证书（绝不触碰 TUIC / Hysteria2 节点，且保留 alpn=["http/1.1"] 与 pinSHA256=""）
+			rawCertDomain := cleanPresetDomain(req.CertDomain)
+			certFile := strings.TrimSpace(req.CertFile)
+			keyFile := strings.TrimSpace(req.KeyFile)
+			certType := strings.TrimSpace(req.CertType)
+
+			sniDomain := cleanPresetDomain(req.SNI)
+			if sniDomain != "" {
+				if err := validateCdnDomain(sniDomain); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			} else {
+				if rawCertDomain != "" && !strings.Contains(rawCertDomain, "*") {
+					sniDomain = rawCertDomain
+				} else if curDetail.SNI != "" {
+					sniDomain = cleanPresetDomain(curDetail.SNI)
+				} else if curDetail.CertDomain != "" && !strings.Contains(curDetail.CertDomain, "*") {
+					sniDomain = cleanPresetDomain(curDetail.CertDomain)
+				}
+			}
+			if sniDomain != "" {
+				if err := validateCdnDomain(sniDomain); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+
+			hasCertInput := rawCertDomain != "" || (certFile != "" && keyFile != "")
+			if hasCertInput {
+				if certType == "" {
+					if strings.Contains(certFile, "/home/ssc/") {
+						certType = "self_signed"
+					} else if strings.Contains(certFile, "/home/acme/") {
+						certType = "acme"
+					}
+				}
+				if (certFile == "" || keyFile == "") && rawCertDomain != "" {
+					if certType == "self_signed" {
+						certFile = filepath.Join("/home/ssc", rawCertDomain, "fullchain.pem")
+						keyFile = filepath.Join("/home/ssc", rawCertDomain, "privkey.pem")
+					} else {
+						cf, kf := findLocalACMECertForDomain(rawCertDomain)
+						if cf != "" && kf != "" {
+							certFile = cf
+							keyFile = kf
+						} else {
+							certFile = filepath.Join("/home/acme", rawCertDomain, "fullchain.pem")
+							keyFile = filepath.Join("/home/acme", rawCertDomain, "privkey.pem")
+						}
+					}
+				}
+				if certFile != "" && keyFile != "" {
+					certChanged := certFile != curDetail.CertFile || keyFile != curDetail.KeyFile || sniDomain != curDetail.SNI || !curDetail.ServerHasTLS
+					if certChanged {
+						if err := validateCdnDomain(sniDomain); err != nil {
+							writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+							return
+						}
+						workDir := currentBasePathDir()
+						if err := updateCdnTLSCert(workDir, req.ID, sniDomain, certFile, keyFile); err != nil {
+							writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新 VLESS-CDN-TLS 证书失败: " + err.Error()})
+							return
+						}
+					}
+				}
+			}
+			req.TLSEnabled = true
+			if sniDomain != "" {
+				req.SNI = sniDomain
+			}
 		}
 
 		var cleanedAddrs []NodeAddrItem

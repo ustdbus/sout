@@ -1261,9 +1261,13 @@ func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, u
 	serverAllowInsecure := "0"
 	var realityPBK, realitySID string
 	isReality := false
+	serverHasTLS := false
 	var serverALPN string
 
 	if tlsMap, ok := ibMap["tls"].(map[string]any); ok {
+		if en, _ := tlsMap["enabled"].(bool); en {
+			serverHasTLS = true
+		}
 		if sn, ok := tlsMap["server_name"].(string); ok && sn != "" {
 			serverSNI = sn
 		}
@@ -1359,8 +1363,11 @@ func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, u
 		}
 	}
 
-	isArgoWs := (proto == "vmess" || (proto == "vless" && (transportType == "ws" || strings.Contains(tag, "argo")))) && wsHost != "" && net.ParseIP(wsHost) == nil
-	if !isArgoWs && strings.Contains(tag, "argo") {
+	tagLower := strings.ToLower(tag)
+	isCdnTLS := !isReality && strings.ToLower(proto) == "vless" && (strings.Contains(tagLower, "cdn") || (transportType == "ws" && serverHasTLS))
+
+	isArgoWs := !serverHasTLS && !isCdnTLS && (proto == "vmess" || (proto == "vless" && (transportType == "ws" || strings.Contains(tagLower, "argo")))) && wsHost != "" && net.ParseIP(wsHost) == nil
+	if !isArgoWs && !serverHasTLS && !isCdnTLS && strings.Contains(tagLower, "argo") {
 		// 尝试从 gateway_meta.json 或 tunnel_domain 补齐域名
 		if sb.workDir != "" {
 			metaPath := filepath.Join(sb.workDir, "gateway_meta.json")
@@ -1387,6 +1394,8 @@ func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, u
 	}
 	if isArgoWs {
 		serverSNI = wsHost
+	} else if isCdnTLS && (serverSNI == "" || net.ParseIP(serverSNI) != nil || serverSNI == "127.0.0.1") && wsHost != "" && net.ParseIP(wsHost) == nil {
+		serverSNI = wsHost
 	}
 
 	if len(addrs) == 0 {
@@ -1395,6 +1404,13 @@ func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, u
 		if isArgoWs {
 			serverAddr = wsHost
 			serverPort = 443
+		} else if isCdnTLS {
+			if wsHost != "" && net.ParseIP(wsHost) == nil {
+				serverAddr = wsHost
+			} else if serverSNI != "" && net.ParseIP(serverSNI) == nil {
+				serverAddr = serverSNI
+			}
+			serverPort = listenPort
 		}
 		addrs = []NodeAddrItem{
 			{
@@ -1496,14 +1512,26 @@ func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, u
 			itemHasTLS = true
 		}
 
+		// vless-cdn-tls 套 CDN 节点：强制启用 TLS、补齐默认 ALPN http/1.1，且保留真实端口
+		if isCdnTLS {
+			itemHasTLS = true
+			if itemALPN == "" {
+				itemALPN = "http/1.1"
+			}
+		}
+
 		// 若开启了 TLS（或 Reality），且 itemFP 为空，默认对齐 s-ui 规范，赋予 "chrome"
 		if itemHasTLS && itemFP == "" {
 			itemFP = "chrome"
 		}
 
-		// SNI 兜底：若当前是 Argo 节点且 itemSNI 为空或为 IP，强制使用 wsHost (隧道域名)
-		if isArgoWs && (itemSNI == "" || net.ParseIP(itemSNI) != nil || itemSNI == "127.0.0.1" || itemSNI == "0.0.0.0") && wsHost != "" {
-			itemSNI = wsHost
+		// SNI 兜底：若当前是 Argo 或 CDN-TLS 节点且 itemSNI 为空或为 IP，强制使用真实域名
+		if (isArgoWs || isCdnTLS) && (itemSNI == "" || net.ParseIP(itemSNI) != nil || itemSNI == "127.0.0.1" || itemSNI == "0.0.0.0") {
+			if wsHost != "" && net.ParseIP(wsHost) == nil {
+				itemSNI = wsHost
+			} else if serverSNI != "" && net.ParseIP(serverSNI) == nil {
+				itemSNI = serverSNI
+			}
 		} else if itemSNI == "" || itemSNI == "127.0.0.1" || itemSNI == "0.0.0.0" {
 			if wsHost != "" && net.ParseIP(wsHost) == nil {
 				itemSNI = wsHost
@@ -2285,9 +2313,15 @@ func (sb *SingBox) DeleteInbounds(ids []int, tunnels []*Tunnel) error {
 	}
 	if len(baseDeleteSet) > 0 {
 		var remainingInbounds []any
+		var deletedTags []string
 		for idx, ib := range inboundsRaw {
 			bID := (idx + 1) * 1000
 			if baseDeleteSet[bID] {
+				if ibMap, ok := ib.(map[string]any); ok {
+					if t, _ := ibMap["tag"].(string); t != "" {
+						deletedTags = append(deletedTags, t)
+					}
+				}
 				sb.removeBranchBinding(bID, "", 0)
 				removeBranchBinding(sb.workDir, bID, "", 0)
 				continue
@@ -2295,6 +2329,19 @@ func (sb *SingBox) DeleteInbounds(ids []int, tunnels []*Tunnel) error {
 			remainingInbounds = append(remainingInbounds, ib)
 		}
 		cfg["inbounds"] = remainingInbounds
+		if len(deletedTags) > 0 {
+			rawAddrs := sb.loadRawInboundAddrs()
+			addrsChanged := false
+			for _, dt := range deletedTags {
+				if _, exists := rawAddrs[dt]; exists {
+					delete(rawAddrs, dt)
+					addrsChanged = true
+				}
+			}
+			if addrsChanged {
+				sb.saveRawInboundAddrs(rawAddrs)
+			}
+		}
 	}
 
 	sb.syncOutboundsInternal(cfg, tunnels)
@@ -2630,6 +2677,8 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 	listen, _ := ibMap["listen"].(string)
 
 	serverHasTLS := false
+	isReality := false
+	isWS := false
 	tlsEnabled := false
 	sni := ""
 
@@ -2644,6 +2693,7 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 			if rMap, hasR := tlsMap["reality"].(map[string]any); hasR && rMap != nil {
 				if rEn, _ := rMap["enabled"].(bool); rEn {
 					serverHasTLS = true
+					isReality = true
 				}
 			}
 		}
@@ -2670,6 +2720,9 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 
 	// 3. 从 transport 传输层中提取 Host 作为 SNI 兜底
 	if trMap, ok := ibMap["transport"].(map[string]any); ok && trMap != nil {
+		if tp, _ := trMap["type"].(string); strings.ToLower(tp) == "ws" {
+			isWS = true
+		}
 		if hdrs, ok := trMap["headers"].(map[string]any); ok && hdrs != nil {
 			if h, ok := hdrs["Host"].(string); ok && h != "" {
 				if sni == "" {
@@ -2682,6 +2735,13 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 		}
 	}
 
+	protoLower := strings.ToLower(proto)
+	tagLower := strings.ToLower(tag)
+	if strings.Contains(tagLower, "reality") {
+		isReality = true
+	}
+	isCdnTLS := !isReality && protoLower == "vless" && (strings.Contains(tagLower, "cdn") || (isWS && serverHasTLS))
+
 	// 4. 组装标准 addrs 列表
 	addrsMap := sb.loadInboundAddrs()
 	addrs := addrsMap[tag]
@@ -2692,7 +2752,13 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 	// 若未记录 addrs，自动根据节点类型回显连接地址
 	// 双栈处理：本机有公网 IPv4 / IPv6 就分别回显；只有一个就只回显那一个；都没有则留空
 	if len(addrs) == 0 {
-		if sni != "" && listen == "127.0.0.1" {
+		if isCdnTLS && sni != "" && port > 0 {
+			// VLESS-CDN-TLS 节点：客户端默认连 CDN 域名 + 监听端口
+			addrs = append(addrs, NodeAddrItem{
+				Server:     sni,
+				ServerPort: port,
+			})
+		} else if sni != "" && listen == "127.0.0.1" {
 			// 隧道/Argo 节点：客户端应连隧道域名
 			addrs = append(addrs, NodeAddrItem{
 				Server:     sni,
@@ -2752,8 +2818,6 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 	keyFile := ""
 	certType := ""
 	isTuicHy2 := false
-	protoLower := strings.ToLower(proto)
-	tagLower := strings.ToLower(tag)
 	if protoLower == "tuic" || protoLower == "hysteria2" || protoLower == "hy2" ||
 		strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
 		isTuicHy2 = true
@@ -2766,6 +2830,8 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 				certType = "self_signed"
 			} else if strings.Contains(cp, "/home/acme/") {
 				certType = "acme"
+			} else {
+				certType = "custom"
 			}
 		}
 		if kp, ok := tlsMap["key_path"].(string); ok && kp != "" {
@@ -2789,6 +2855,8 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 		SNI:            sni,
 		ServerHasTLS:   serverHasTLS,
 		IsTuicHy2:      isTuicHy2,
+		IsReality:      isReality,
+		IsCdnTLS:       isCdnTLS,
 		CertDomain:     certDom,
 		CertFile:       certFile,
 		KeyFile:        keyFile,
@@ -2831,17 +2899,43 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 
 	sni = strings.TrimSpace(sni)
 
+	protoLower := strings.ToLower(proto)
+	tagLower := strings.ToLower(tag)
+	isWSInbound := false
+	if trMap, ok := ibMap["transport"].(map[string]any); ok && trMap != nil {
+		if tp, _ := trMap["type"].(string); strings.ToLower(tp) == "ws" {
+			isWSInbound = true
+		}
+	}
+	isRealityInbound := strings.Contains(tagLower, "reality")
+	serverCertTLS := false
+	if tlsMap, ok := ibMap["tls"].(map[string]any); ok && tlsMap != nil {
+		if rMap, ok := tlsMap["reality"].(map[string]any); ok && rMap != nil {
+			if rEn, _ := rMap["enabled"].(bool); rEn {
+				isRealityInbound = true
+			}
+		}
+		if cp, _ := tlsMap["certificate_path"].(string); cp != "" {
+			serverCertTLS = true
+		}
+	}
+	isCdnTLS := !isRealityInbound && protoLower == "vless" && (strings.Contains(tagLower, "cdn") || (isWSInbound && serverCertTLS))
+	if isCdnTLS {
+		tlsEnabled = true
+	}
+
 	// 若服务端原本有 tls 配置（如 Reality 或证书）
 	if tlsMap, ok := ibMap["tls"].(map[string]any); ok && tlsMap != nil && len(tlsMap) > 0 {
 		tlsMap["enabled"] = tlsEnabled
 		if sni != "" {
 			tlsMap["server_name"] = sni
 		}
-		proto, _ := ibMap["type"].(string)
-		if proto == "tuic" || proto == "hysteria2" {
+		if protoLower == "tuic" || protoLower == "hysteria2" {
 			if _, hasALPN := tlsMap["alpn"]; !hasALPN {
 				tlsMap["alpn"] = []string{"h3"}
 			}
+		} else if isCdnTLS {
+			tlsMap["alpn"] = []string{"http/1.1"}
 		}
 		ibMap["tls"] = tlsMap
 	}
@@ -2880,7 +2974,7 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 			if targetSNI == "" && net.ParseIP(a.Server) == nil && !strings.Contains(a.Server, ":") {
 				targetSNI = a.Server
 			}
-			item["tls"] = map[string]any{
+			tlsObj := map[string]any{
 				"enabled":     true,
 				"server_name": targetSNI,
 				"insecure":    false,
@@ -2889,6 +2983,10 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 					"fingerprint": "chrome",
 				},
 			}
+			if isCdnTLS {
+				tlsObj["alpn"] = []string{"http/1.1"}
+			}
+			item["tls"] = tlsObj
 		}
 		newRawItems = append(newRawItems, item)
 	}

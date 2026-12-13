@@ -176,6 +176,110 @@ func findFreePort(preferred int) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
+// findFreeCdnPort 按 Cloudflare HTTPS 端口优先序探测首个空闲端口，兜底 findFreePort(2053)
+func findFreeCdnPort() int {
+	candidates := []int{2053, 2087, 8443, 2096, 2083, 443}
+	for _, p := range candidates {
+		if l, err := net.Listen("tcp", fmt.Sprintf(":%d", p)); err == nil {
+			_ = l.Close()
+			return p
+		}
+	}
+	return findFreePort(2053)
+}
+
+// cleanPresetDomain 规范化域名：去首尾空格、协议前缀和尾斜杠/路径
+func cleanPresetDomain(raw string) string {
+	d := strings.TrimSpace(raw)
+	lower := strings.ToLower(d)
+	if strings.HasPrefix(lower, "https://") {
+		d = d[len("https://"):]
+	} else if strings.HasPrefix(lower, "http://") {
+		d = d[len("http://"):]
+	}
+	if idx := strings.Index(d, "/"); idx != -1 {
+		d = d[:idx]
+	}
+	d = strings.TrimRight(strings.TrimSpace(d), "/")
+	return d
+}
+
+// validateCdnDomain 校验 CDN 子域名，显式拦截空值、通配符 * 及空白字符
+func validateCdnDomain(dom string) error {
+	if dom == "" {
+		return fmt.Errorf("请填写有效的 CDN 域名（Host / SNI）！")
+	}
+	if strings.Contains(dom, "*") || strings.ContainsAny(dom, " \t\r\n") {
+		return fmt.Errorf("请填写具体 CDN 子域名（如 cdn.example.com），不能包含通配符 * 或空白字符")
+	}
+	return nil
+}
+
+// normalizeCdnWSPath 规范化 vless-cdn-tls 的 WebSocket 路径，留空自动生成 "/ws" + 8位随机十六进制
+func normalizeCdnWSPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "/ws" + genRandHex(4)
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
+}
+
+// findLocalACMECertForDomain 在 /home/acme/<domain> 及 scanLocalACMECerts() 中查找本地 ACME 证书
+func findLocalACMECertForDomain(domain string) (string, string) {
+	domain = cleanPresetDomain(domain)
+	if domain == "" {
+		return "", ""
+	}
+	dirPath := filepath.Join("/home/acme", filepath.Base(domain))
+	certCandidates := []string{
+		filepath.Join(dirPath, "fullchain.pem"),
+		filepath.Join(dirPath, "cert.crt"),
+		filepath.Join(dirPath, domain+".cer"),
+	}
+	keyCandidates := []string{
+		filepath.Join(dirPath, "privkey.pem"),
+		filepath.Join(dirPath, "private.key"),
+		filepath.Join(dirPath, domain+".key"),
+	}
+	var certPath, keyPath string
+	for _, c := range certCandidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			certPath = c
+			break
+		}
+	}
+	for _, k := range keyCandidates {
+		if fi, err := os.Stat(k); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			keyPath = k
+			break
+		}
+	}
+	if certPath != "" && keyPath != "" {
+		return certPath, keyPath
+	}
+
+	// 兜底匹配 scanLocalACMECerts（兼容泛域名如 *.example.com 或父域证书）
+	domLower := strings.ToLower(domain)
+	for _, item := range scanLocalACMECerts() {
+		itemDom := strings.ToLower(strings.TrimSpace(item["domain"]))
+		if itemDom == domLower {
+			return item["cert"], item["key"]
+		}
+		if strings.HasPrefix(itemDom, "*.") {
+			suffix := strings.TrimPrefix(itemDom, "*")
+			if strings.HasSuffix(domLower, suffix) && len(domLower) > len(suffix) {
+				return item["cert"], item["key"]
+			}
+		} else if strings.HasSuffix(domLower, "."+itemDom) {
+			return item["cert"], item["key"]
+		}
+	}
+	return "", ""
+}
+
 // getActivePanelMode 获取当前真实运行的 panel 模式 ("sing-box" 或 "s-ui")
 func getActivePanelMode(workDir string) string {
 	mode := "sing-box"
@@ -206,6 +310,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 		"vless_argo":    {Exists: false},
 		"vless_reality": {Exists: false},
 		"tuic_hy2":      {Exists: false},
+		"vless_cdn_tls": {Exists: false},
 	}
 
 	mode := getActivePanelMode(workDir)
@@ -250,20 +355,34 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 				typeLower := strings.ToLower(typeStr)
 				port := int(getFloat(item["listen_port"]))
 				tlsID := item["tls_id"]
+				hasTLSID := int(getFloat(tlsID)) > 0
+				isRealityTLS := tlsID != nil && realityTIDMap[tlsID]
 
 				if typeLower == "cloudflared" || tagLower == "cf-tunnel-in" || strings.HasPrefix(tagLower, "cf-tunnel") {
 					continue
 				}
 
-				// 1. VLESS-Argo 判定 (Tag含 argo 或 VLESS+WS传输)
-				if !res["vless_argo"].Exists {
-					isWS := false
-					if tr, ok := item["transport"].(map[string]any); ok {
-						if tType, _ := tr["type"].(string); strings.ToLower(tType) == "ws" {
-							isWS = true
-						}
+				isWS := false
+				if tr, ok := item["transport"].(map[string]any); ok {
+					if tType, _ := tr["type"].(string); strings.ToLower(tType) == "ws" {
+						isWS = true
 					}
-					if strings.Contains(tagLower, "argo") || (typeLower == "vless" && isWS) {
+				}
+				isCdnTLS := strings.Contains(tagLower, "cdn") || (typeLower == "vless" && isWS && hasTLSID && !isRealityTLS)
+
+				// 1. VLESS-CDN-TLS 判定 (Tag含 cdn 或 VLESS+WS+服务端TLS且非Reality)
+				if !res["vless_cdn_tls"].Exists && isCdnTLS {
+					res["vless_cdn_tls"] = ExistingPresetInfo{
+						Exists: true,
+						Tag:    tag,
+						Port:   port,
+						Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
+					}
+				}
+
+				// 2. VLESS-Argo 判定 (Tag含 argo 或 VLESS+WS且无服务端TLS，绝不误判 vless-cdn-tls)
+				if !res["vless_argo"].Exists && !isCdnTLS {
+					if strings.Contains(tagLower, "argo") || (typeLower == "vless" && isWS && !hasTLSID) {
 						res["vless_argo"] = ExistingPresetInfo{
 							Exists: true,
 							Tag:    tag,
@@ -273,13 +392,9 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 					}
 				}
 
-				// 2. VLESS-Reality 判定 (Tag含 reality 或 VLESS+关联Reality TLS)
-				if !res["vless_reality"].Exists {
-					isReality := false
-					if tlsID != nil && realityTIDMap[tlsID] {
-						isReality = true
-					}
-					if strings.Contains(tagLower, "reality") || (typeLower == "vless" && isReality) {
+				// 3. VLESS-Reality 判定 (Tag含 reality 或 VLESS+关联Reality TLS)
+				if !res["vless_reality"].Exists && !isCdnTLS {
+					if strings.Contains(tagLower, "reality") || (typeLower == "vless" && isRealityTLS) {
 						res["vless_reality"] = ExistingPresetInfo{
 							Exists: true,
 							Tag:    tag,
@@ -289,7 +404,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 					}
 				}
 
-				// 3. TUIC / Hysteria2 判定 (协议为 tuic/hy2 或 Tag含 tuic/hy2)
+				// 4. TUIC / Hysteria2 判定 (协议为 tuic/hy2 或 Tag含 tuic/hy2)
 				if !res["tuic_hy2"].Exists {
 					if typeLower == "tuic" || typeLower == "hy2" || typeLower == "hysteria2" ||
 						strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
@@ -323,15 +438,39 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						continue
 					}
 
-					// 1. VLESS-Argo 判定 (Tag含 argo 或 VLESS+WS传输)
-					if !res["vless_argo"].Exists {
-						isWS := false
-						if tr, ok := ibMap["transport"].(map[string]any); ok {
-							if tType, _ := tr["type"].(string); strings.ToLower(tType) == "ws" {
-								isWS = true
+					isWS := false
+					if tr, ok := ibMap["transport"].(map[string]any); ok {
+						if tType, _ := tr["type"].(string); strings.ToLower(tType) == "ws" {
+							isWS = true
+						}
+					}
+					serverHasTLS := false
+					isReality := false
+					if tls, ok := ibMap["tls"].(map[string]any); ok && tls != nil {
+						if en, _ := tls["enabled"].(bool); en {
+							serverHasTLS = true
+						}
+						if realObj, ok := tls["reality"].(map[string]any); ok && realObj != nil {
+							if rEn, exists := realObj["enabled"].(bool); !exists || rEn {
+								isReality = true
 							}
 						}
-						if strings.Contains(tagLower, "argo") || (typeLower == "vless" && isWS) {
+					}
+					isCdnTLS := !isReality && (strings.Contains(tagLower, "cdn") || (typeLower == "vless" && isWS && serverHasTLS))
+
+					// 1. VLESS-CDN-TLS 判定 (Tag含 cdn 或 VLESS+WS+服务端TLS)
+					if !res["vless_cdn_tls"].Exists && isCdnTLS {
+						res["vless_cdn_tls"] = ExistingPresetInfo{
+							Exists: true,
+							Tag:    tag,
+							Port:   port,
+							Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
+						}
+					}
+
+					// 2. VLESS-Argo 判定 (Tag含 argo 或 VLESS+WS且无服务端TLS，绝不误判 vless-cdn-tls)
+					if !res["vless_argo"].Exists && !isCdnTLS {
+						if strings.Contains(tagLower, "argo") || (typeLower == "vless" && isWS && !serverHasTLS) {
 							res["vless_argo"] = ExistingPresetInfo{
 								Exists: true,
 								Tag:    tag,
@@ -341,14 +480,8 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						}
 					}
 
-					// 2. VLESS-Reality 判定 (Tag含 reality 或 VLESS+reality配置)
-					if !res["vless_reality"].Exists {
-						isReality := false
-						if tls, ok := ibMap["tls"].(map[string]any); ok {
-							if realObj, ok := tls["reality"].(map[string]any); ok && realObj != nil {
-								isReality = true
-							}
-						}
+					// 3. VLESS-Reality 判定 (Tag含 reality 或 VLESS+reality配置)
+					if !res["vless_reality"].Exists && !isCdnTLS {
 						if strings.Contains(tagLower, "reality") || (typeLower == "vless" && isReality) {
 							res["vless_reality"] = ExistingPresetInfo{
 								Exists: true,
@@ -359,7 +492,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						}
 					}
 
-					// 3. TUIC / Hysteria2 判定
+					// 4. TUIC / Hysteria2 判定
 					if !res["tuic_hy2"].Exists {
 						if typeLower == "tuic" || typeLower == "hy2" || typeLower == "hysteria2" ||
 							strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
@@ -384,7 +517,16 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 				protoLower := strings.ToLower(ib.Protocol)
 				remLower := strings.ToLower(ib.Remark)
 
-				if !res["vless_argo"].Exists {
+				isCdnFallback := strings.Contains(tagLower, "cdn") || strings.Contains(remLower, "cdn")
+				if !res["vless_cdn_tls"].Exists && isCdnFallback {
+					res["vless_cdn_tls"] = ExistingPresetInfo{
+						Exists: true,
+						Tag:    ib.Tag,
+						Port:   ib.Port,
+						Detail: fmt.Sprintf("Tag: %s (端口: %d)", ib.Tag, ib.Port),
+					}
+				}
+				if !res["vless_argo"].Exists && !isCdnFallback {
 					if strings.Contains(tagLower, "argo") || strings.Contains(remLower, "argo") {
 						res["vless_argo"] = ExistingPresetInfo{
 							Exists: true,
@@ -394,7 +536,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						}
 					}
 				}
-				if !res["vless_reality"].Exists {
+				if !res["vless_reality"].Exists && !isCdnFallback {
 					if strings.Contains(tagLower, "reality") || strings.Contains(remLower, "reality") {
 						res["vless_reality"] = ExistingPresetInfo{
 							Exists: true,
@@ -455,24 +597,26 @@ func apiNodePresetInfoHandler(w http.ResponseWriter, r *http.Request) {
 	existing := detectExistingPresets(workDir)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"panel_mode":     mode,
-		"has_tunnel":     hasTunnel,
-		"domain":         domain,
-		"node_port":      nodePort,
-		"ws_path":        wsPath,
-		"public_ip":      pubIP,
-		"public_ipv6":    pubIPv6,
-		"acme_certs":     certs,
-		"existing_nodes": existing,
+		"ok":               true,
+		"panel_mode":       mode,
+		"has_tunnel":       hasTunnel,
+		"domain":           domain,
+		"node_port":        nodePort,
+		"ws_path":          wsPath,
+		"cdn_default_port": findFreeCdnPort(),
+		"public_ip":        pubIP,
+		"public_ipv6":      pubIPv6,
+		"acme_certs":       certs,
+		"existing_nodes":   existing,
 	})
 }
 
 // NodeCreatePresetReq 节点预设创建请求
 type NodeCreatePresetReq struct {
-	Preset   string `json:"preset"` // "vless_argo", "vless_reality", "tuic_hy2"
+	Preset   string `json:"preset"` // "vless_argo", "vless_reality", "tuic_hy2", "vless_cdn_tls"
 	Domain   string `json:"domain,omitempty"`
 	Port     int    `json:"port,omitempty"`
+	WSPath   string `json:"ws_path,omitempty"`
 	SNI      string `json:"sni,omitempty"`
 	CertType string `json:"cert_type,omitempty"` // "self_signed", "local_acme", "custom"
 	CertFile string `json:"cert_file,omitempty"`
@@ -509,6 +653,8 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 				presetTitle = "VLESS-Reality"
 			case "tuic_hy2":
 				presetTitle = "TUIC / Hysteria2"
+			case "vless_cdn_tls":
+				presetTitle = "VLESS-CDN-TLS"
 			}
 			writeJSON(w, http.StatusBadRequest, map[string]string{
 				"error": fmt.Sprintf("已存在 %s 节点 (%s)，如需重新创建请先删除现有节点。", presetTitle, info.Detail),
@@ -638,6 +784,117 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":      true,
 				"message": fmt.Sprintf("TUIC 与 Hysteria2 高速节点已成功创建并上线 (域名 %s, 自签/免证书: %v)", certDomain, isInsecure),
+			})
+
+		case "vless_cdn_tls":
+			cdnDomain := cleanPresetDomain(req.Domain)
+			if err := validateCdnDomain(cdnDomain); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": err.Error(),
+				})
+				return
+			}
+			cdnPort := req.Port
+			if cdnPort == 0 {
+				cdnPort = findFreeCdnPort()
+			} else if cdnPort < 1 || cdnPort > 65535 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "监听端口必须在 1-65535 之间",
+				})
+				return
+			}
+			wsPath := normalizeCdnWSPath(req.WSPath)
+
+			certType := strings.TrimSpace(req.CertType)
+			certFile := strings.TrimSpace(req.CertFile)
+			keyFile := strings.TrimSpace(req.KeyFile)
+			if certType == "" {
+				if certFile != "" && keyFile != "" {
+					certType = "custom"
+				} else {
+					certType = "self_signed"
+				}
+			}
+
+			switch certType {
+			case "local_acme":
+				if certFile == "" || keyFile == "" {
+					cf, kf := findLocalACMECertForDomain(cdnDomain)
+					certFile = cf
+					keyFile = kf
+				}
+				if certFile == "" || keyFile == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{
+						"error": fmt.Sprintf("未在本地找到 %s 对应的 ACME 证书，请先在证书管理申请证书，或选择自签/自定义证书。", cdnDomain),
+					})
+					return
+				}
+				if fi, err := os.Stat(certFile); err != nil || fi.IsDir() || fi.Size() == 0 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{
+						"error": fmt.Sprintf("本地 ACME 证书文件无效或不存在: %s", certFile),
+					})
+					return
+				}
+				if fi, err := os.Stat(keyFile); err != nil || fi.IsDir() || fi.Size() == 0 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{
+						"error": fmt.Sprintf("本地 ACME 私钥文件无效或不存在: %s", keyFile),
+					})
+					return
+				}
+			case "self_signed":
+				cf, kf, err := createSelfSignedCert(cdnDomain)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{
+						"error": "自动生成自签证书失败: " + err.Error(),
+					})
+					return
+				}
+				certFile = cf
+				keyFile = kf
+			case "custom":
+				if certFile == "" || keyFile == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{
+						"error": "自定义证书模式下必须填写证书文件与私钥文件路径",
+					})
+					return
+				}
+				if fi, err := os.Stat(certFile); err != nil || fi.IsDir() || fi.Size() == 0 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{
+						"error": fmt.Sprintf("自定义证书文件不存在或为空: %s", certFile),
+					})
+					return
+				}
+				if fi, err := os.Stat(keyFile); err != nil || fi.IsDir() || fi.Size() == 0 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{
+						"error": fmt.Sprintf("自定义私钥文件不存在或为空: %s", keyFile),
+					})
+					return
+				}
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "不支持的证书模式: " + certType,
+				})
+				return
+			}
+
+			if panelMode == "s-ui" {
+				err := createSUICdnTLSNode(workDir, cdnDomain, cdnPort, wsPath, certFile, keyFile)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "s-ui 模式下创建 VLESS-CDN-TLS 失败: " + err.Error()})
+					return
+				}
+			} else {
+				err := createSingBoxCdnTLSNode(workDir, cdnDomain, cdnPort, wsPath, certFile, keyFile)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "sing-box 独立模式下创建 VLESS-CDN-TLS 失败: " + err.Error()})
+					return
+				}
+			}
+
+			invalidateInbounds()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"message": fmt.Sprintf("VLESS-CDN-TLS 节点已成功创建 (端口 %d, 域名 %s, 路径 %s)", cdnPort, cdnDomain, wsPath),
 			})
 
 		default:
@@ -849,6 +1106,160 @@ func createSUITuicHy2Nodes(workDir, certDomain, certFile, keyFile string, isInse
 	os.Setenv("CONGESTION_CONTROL", "bbr")
 
 	toolSUIApplyTuicHy2(nil)
+	return nil
+}
+
+// ensureSUICdnTLSTemplate 在 s-ui 中创建或复用独立的 CDN TLS 模板（name = "cdn-tls-" + domain，alpn = ["http/1.1"]）
+// 绝不复用 TUIC/Hy2 的 alpn=["h3"] 模板。
+func ensureSUICdnTLSTemplate(sui *SUI, domain, certFile, keyFile string) (any, error) {
+	tlsName := "cdn-tls-" + domain
+	var existingID any = 0
+
+	tlsResp, _ := suiAPICall(sui.APIRoot(), sui.APIToken(), "GET", "tls", nil)
+	if tlsResp != nil {
+		if obj, ok := tlsResp["obj"].(map[string]any); ok {
+			if list, ok := obj["tls"].([]any); ok {
+				for _, t := range list {
+					if m, ok := t.(map[string]any); ok {
+						if name, _ := m["name"].(string); name == tlsName {
+							existingID = m["id"]
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	action := "new"
+	if int(getFloat(existingID)) > 0 {
+		action = "edit"
+	}
+
+	tlsPayload := map[string]any{
+		"id":   existingID,
+		"name": tlsName,
+		"server": map[string]any{
+			"enabled":          true,
+			"server_name":      domain,
+			"alpn":             []string{"http/1.1"},
+			"certificate_path": certFile,
+			"key_path":         keyFile,
+		},
+		"client": map[string]any{
+			"enabled":     true,
+			"insecure":    false,
+			"server_name": domain,
+			"alpn":        []string{"http/1.1"},
+			"utls": map[string]any{
+				"enabled":     true,
+				"fingerprint": "chrome",
+			},
+		},
+	}
+
+	payBytes, _ := json.Marshal(tlsPayload)
+	resp, err := suiAPICall(sui.APIRoot(), sui.APIToken(), "POST", "save", url.Values{
+		"object": {"tls"},
+		"action": {action},
+		"data":   {string(payBytes)},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("保存 s-ui CDN TLS 模板失败: %w", err)
+	}
+
+	tlsID := existingID
+	if resp != nil {
+		if obj, ok := resp["obj"].(map[string]any); ok {
+			if idVal, ok := obj["id"]; ok && int(getFloat(idVal)) > 0 {
+				tlsID = idVal
+			}
+		}
+	}
+
+	if int(getFloat(tlsID)) <= 0 {
+		time.Sleep(150 * time.Millisecond)
+		tlsResp2, _ := suiAPICall(sui.APIRoot(), sui.APIToken(), "GET", "tls", nil)
+		if tlsResp2 != nil {
+			if obj, ok := tlsResp2["obj"].(map[string]any); ok {
+				if list, ok := obj["tls"].([]any); ok {
+					for _, t := range list {
+						if m, ok := t.(map[string]any); ok {
+							if name, _ := m["name"].(string); name == tlsName {
+								tlsID = m["id"]
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if int(getFloat(tlsID)) <= 0 {
+		return nil, fmt.Errorf("创建 s-ui CDN TLS 模板成功但未获取到有效 tls_id")
+	}
+	return tlsID, nil
+}
+
+func createSUICdnTLSNode(workDir, domain string, port int, wsPath, certFile, keyFile string) error {
+	sui, err := DetectSUI(workDir)
+	if err != nil {
+		return err
+	}
+
+	tlsID, err := ensureSUICdnTLSTemplate(sui, domain, certFile, keyFile)
+	if err != nil {
+		return err
+	}
+
+	cleanWS := normalizeCdnWSPath(wsPath)
+	cdnTag := fmt.Sprintf("vless-cdn-tls-%s", genRandSuffix())
+
+	cdnPayload := map[string]any{
+		"id":          0,
+		"type":        "vless",
+		"tag":         cdnTag,
+		"tls_id":      tlsID,
+		"listen":      "::",
+		"listen_port": port,
+		"transport": map[string]any{
+			"type":                   "ws",
+			"path":                   cleanWS,
+			"headers":                map[string]any{"Host": domain},
+			"max_early_data":         2560,
+			"early_data_header_name": "Sec-WebSocket-Protocol",
+		},
+		"addrs": []any{
+			map[string]any{
+				"server":      domain,
+				"server_port": port,
+				"tls": map[string]any{
+					"enabled":     true,
+					"insecure":    false,
+					"pinSHA256":   "",
+					"server_name": domain,
+					"alpn":        []string{"http/1.1"},
+					"utls": map[string]any{
+						"enabled":     true,
+						"fingerprint": "chrome",
+					},
+				},
+			},
+		},
+	}
+
+	payBytes, _ := json.Marshal(cdnPayload)
+	_, err = suiAPICall(sui.APIRoot(), sui.APIToken(), "POST", "save", url.Values{
+		"object": {"inbounds"},
+		"action": {"new"},
+		"data":   {string(payBytes)},
+	})
+	if err != nil {
+		return err
+	}
+
+	bindSUIDefaultClient(sui)
 	return nil
 }
 
@@ -1155,6 +1566,183 @@ func createSingBoxTuicHy2Nodes(workDir, certDomain, certFile, keyFile string, is
 		_ = sb.syncToEmbedded(cfg)
 	}
 	return nil
+}
+
+func createSingBoxCdnTLSNode(workDir, domain string, port int, wsPath, certFile, keyFile string) error {
+	sb, err := DetectSingBox(workDir)
+	if err != nil {
+		return err
+	}
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+
+	cfg, err := sb.loadConfig()
+	if err != nil {
+		return err
+	}
+
+	cleanWS := normalizeCdnWSPath(wsPath)
+	cdnTag := fmt.Sprintf("vless-cdn-tls-%s", genRandSuffix())
+
+	// 优先复用现有入站的默认/admin 用户 UUID，无则新建
+	cUUID := ""
+	inbounds, _ := cfg["inbounds"].([]any)
+	for _, raw := range inbounds {
+		if ibMap, ok := raw.(map[string]any); ok {
+			if users, ok := ibMap["users"].([]any); ok {
+				for _, uRaw := range users {
+					if uMap, ok := uRaw.(map[string]any); ok {
+						uName, _ := uMap["name"].(string)
+						uid, _ := uMap["uuid"].(string)
+						if (uName == "admin" || uName == "default") && uid != "" {
+							cUUID = uid
+							break
+						}
+					}
+				}
+			}
+		}
+		if cUUID != "" {
+			break
+		}
+	}
+	if cUUID == "" {
+		cUUID = genUUID()
+	}
+
+	newIb := map[string]any{
+		"type":        "vless",
+		"tag":         cdnTag,
+		"listen":      "::",
+		"listen_port": port,
+		"users": []any{
+			map[string]any{"name": "admin", "uuid": cUUID},
+		},
+		"tls": map[string]any{
+			"enabled":          true,
+			"server_name":      domain,
+			"alpn":             []string{"http/1.1"},
+			"certificate_path": certFile,
+			"key_path":         keyFile,
+		},
+		"transport": map[string]any{
+			"type":                   "ws",
+			"path":                   cleanWS,
+			"headers":                map[string]any{"Host": domain},
+			"max_early_data":         2560,
+			"early_data_header_name": "Sec-WebSocket-Protocol",
+		},
+	}
+	cfg["inbounds"] = append(inbounds, newIb)
+
+	if err := sb.saveConfig(cfg); err != nil {
+		return err
+	}
+
+	addrsMap := sb.loadRawInboundAddrs()
+	addrsMap[cdnTag] = []map[string]any{
+		{
+			"server":      domain,
+			"server_port": port,
+			"tls": map[string]any{
+				"enabled":     true,
+				"insecure":    false,
+				"server_name": domain,
+				"alpn":        []string{"http/1.1"},
+				"utls": map[string]any{
+					"enabled":     true,
+					"fingerprint": "chrome",
+				},
+			},
+		},
+	}
+	sb.saveRawInboundAddrs(addrsMap)
+	return nil
+}
+
+// updateCdnTLSCert 单独更新指定 vless-cdn-tls 节点的证书配置，严禁触碰 TUIC/Hysteria2 节点，
+// 并始终保留 alpn: ["http/1.1"] 与 s-ui pinSHA256: "" 规避自签证书 Pinning 陷阱。
+func updateCdnTLSCert(workDir string, inboundID int, certDomain, certFile, keyFile string) error {
+	certDomain = cleanPresetDomain(certDomain)
+	if err := validateCdnDomain(certDomain); err != nil {
+		return err
+	}
+
+	panelMode := getActivePanelMode(workDir)
+	if panelMode == "s-ui" {
+		sui, err := DetectSUI(workDir)
+		if err != nil {
+			return err
+		}
+		tlsID, err := ensureSUICdnTLSTemplate(sui, certDomain, certFile, keyFile)
+		if err != nil {
+			return err
+		}
+		inbounds, err := sui.apiInbounds(inboundID)
+		if err != nil || len(inbounds) == 0 {
+			return fmt.Errorf("获取 s-ui 入站 (ID: %d) 失败: %w", inboundID, err)
+		}
+		inbound := inbounds[0]
+		inbound["tls_id"] = tlsID
+		if tr, ok := inbound["transport"].(map[string]any); ok && tr != nil {
+			if hdrs, ok := tr["headers"].(map[string]any); ok && hdrs != nil {
+				hdrs["Host"] = certDomain
+			}
+		}
+		if rawAddrs, ok := inbound["addrs"].([]any); ok {
+			for _, aRaw := range rawAddrs {
+				if aMap, ok := aRaw.(map[string]any); ok {
+					aMap["tls"] = map[string]any{
+						"enabled":     true,
+						"insecure":    false,
+						"pinSHA256":   "",
+						"server_name": certDomain,
+						"alpn":        []string{"http/1.1"},
+						"utls": map[string]any{
+							"enabled":     true,
+							"fingerprint": "chrome",
+						},
+					}
+				}
+			}
+		}
+		return sui.apiSaveInbound("edit", inbound)
+	}
+
+	// sing-box 独立模式
+	sb, err := DetectSingBox(workDir)
+	if err != nil {
+		return err
+	}
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+
+	cfg, err := sb.loadConfig()
+	if err != nil {
+		return err
+	}
+	inboundsRaw, _ := cfg["inbounds"].([]any)
+	idx := (inboundID / 1000) - 1
+	if idx < 0 || idx >= len(inboundsRaw) {
+		return fmt.Errorf("节点不存在")
+	}
+	ibMap, ok := inboundsRaw[idx].(map[string]any)
+	if !ok {
+		return fmt.Errorf("节点配置格式无效")
+	}
+	ibMap["tls"] = map[string]any{
+		"enabled":          true,
+		"server_name":      certDomain,
+		"alpn":             []string{"http/1.1"},
+		"certificate_path": certFile,
+		"key_path":         keyFile,
+	}
+	if tr, ok := ibMap["transport"].(map[string]any); ok && tr != nil {
+		if hdrs, ok := tr["headers"].(map[string]any); ok && hdrs != nil {
+			hdrs["Host"] = certDomain
+		}
+	}
+	return sb.saveConfig(cfg)
 }
 
 // updateTuicHy2Cert 照着现有的 TUIC 与 Hysteria2 生成逻辑，将新的证书成对应用到现有的两个节点上

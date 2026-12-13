@@ -178,6 +178,8 @@ type NodeDetailInfo struct {
 	SNI            string         `json:"sni"`
 	ServerHasTLS   bool           `json:"server_has_tls"`
 	IsTuicHy2      bool           `json:"is_tuic_hy2"`
+	IsReality      bool           `json:"is_reality"`
+	IsCdnTLS       bool           `json:"is_cdn_tls"`
 	CertDomain     string         `json:"cert_domain,omitempty"`
 	CertFile       string         `json:"cert_file,omitempty"`
 	KeyFile        string         `json:"key_file,omitempty"`

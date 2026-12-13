@@ -1290,7 +1290,16 @@ func toolSingboxParsePorts(args []string) {
 		tr, _ := ib["transport"].(map[string]any)
 		tlsMap, _ := ib["tls"].(map[string]any)
 
-		if (strings.Contains(t, "argo") || (tp == "vless" || tp == "vmess") && tr != nil && tr["type"] == "ws") && lp > 0 {
+		tLower := strings.ToLower(t)
+		hasServerTLS := false
+		if tlsMap != nil {
+			if en, _ := tlsMap["enabled"].(bool); en {
+				hasServerTLS = true
+			}
+		}
+		isCdnTLS := strings.Contains(tLower, "cdn") || (tp == "vless" && tr != nil && tr["type"] == "ws" && hasServerTLS)
+
+		if !isCdnTLS && (strings.Contains(tLower, "argo") || (tp == "vless" || tp == "vmess") && tr != nil && tr["type"] == "ws") && lp > 0 {
 			fmt.Printf("old_node_port=%d\n", int(lp))
 			if tr != nil {
 				trP, _ := tr["path"].(string)
