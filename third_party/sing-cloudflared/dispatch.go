@@ -173,18 +173,13 @@ func (s *Service) handleTCPStream(ctx context.Context, stream io.ReadWriteCloser
 	defer s.flowLimiter.Release(limit)
 
 	warpRouting := s.configManager.Snapshot().WarpRouting
-	targetConn, cleanup, err := s.dialRouterTCPWithMetadata(ctx, destination, routedPipeTCPOptions{
-		timeout: warpRouting.ConnectTimeout,
-		onHandshake: func(conn net.Conn) {
-			_ = applyTCPKeepAlive(conn, warpRouting.TCPKeepAlive)
-		},
-	})
+	targetConn, err := s.dialRouterTCP(ctx, destination, warpRouting.ConnectTimeout, warpRouting.TCPKeepAlive)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "dial tcp origin: ", err)
 		respWriter.WriteResponse(err, nil)
 		return
 	}
-	defer cleanup()
+	defer targetConn.Close()
 
 	err = respWriter.WriteResponse(nil, nil)
 	if err != nil {
@@ -297,13 +292,6 @@ func (s *Service) roundTripHTTP(ctx context.Context, stream io.ReadWriteCloser, 
 	}
 
 	httpRequest = normalizeOriginRequest(request.Type, httpRequest, service.OriginRequest)
-	requestCtx := httpRequest.Context()
-	if service.OriginRequest.ConnectTimeout > 0 {
-		var cancel context.CancelFunc
-		requestCtx, cancel = context.WithTimeout(requestCtx, service.OriginRequest.ConnectTimeout)
-		defer cancel()
-		httpRequest = httpRequest.WithContext(requestCtx)
-	}
 
 	httpClient := &http.Client{
 		Transport: httpTransport,
@@ -358,7 +346,7 @@ func (s *Service) newRouterOriginTransport(ctx context.Context, destination M.So
 	if err != nil {
 		return nil, nil, err
 	}
-	input, cleanup, err := s.dialRouterTCPWithMetadata(ctx, destination, routedPipeTCPOptions{})
+	input, err := s.dialRouterTCP(ctx, destination, originRequest.ConnectTimeout, originRequest.TCPKeepAlive)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -376,7 +364,7 @@ func (s *Service) newRouterOriginTransport(ctx context.Context, destination M.So
 			return input, nil
 		},
 	}
-	return httpTransport, cleanup, nil
+	return httpTransport, func() { input.Close() }, nil
 }
 
 func (s *Service) newDirectOriginTransport(service config.ResolvedService, requestHost string) (*http.Transport, func(), error) {

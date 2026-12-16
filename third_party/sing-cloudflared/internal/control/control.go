@@ -25,6 +25,8 @@ var ClientVersion = "sing-cloudflared"
 
 var ErrNonRemoteManagedTunnelUnsupported = E.New("cloudflared only supports remote-managed tunnels")
 
+var ErrUnauthorized = E.New("Unauthorized")
+
 var NewRegistrationClient = func(ctx context.Context, stream io.ReadWriteCloser) RegistrationRPCClient {
 	return CreateRegistrationClient(ctx, stream)
 }
@@ -78,8 +80,10 @@ func IsDuplicateConnectionError(err error) bool {
 		return false
 	}
 	msg := err.Error()
+	lower := strings.ToLower(msg)
 	return strings.Contains(strings.ToUpper(msg), "EDUPCONN") ||
-		strings.Contains(strings.ToLower(msg), "duplicate connection")
+		strings.Contains(lower, "duplicate connection") ||
+		strings.Contains(lower, "already connected to this edge server")
 }
 
 func CreateRegistrationClient(ctx context.Context, stream io.ReadWriteCloser) *RegistrationClient {
@@ -143,7 +147,16 @@ func (c *RegistrationClient) RegisterConnection(
 			return nil, E.Cause(err, "read registration error")
 		}
 		cause, _ := resultError.Cause()
-		registrationError := E.New(cause)
+		// EDUPCONN only rejects this edge server, whatever shouldRetry says.
+		if cause == "EDUPCONN" {
+			return nil, E.New("already connected to this edge server")
+		}
+		var registrationError error
+		if detail, unauthorized := strings.CutPrefix(cause, "Unauthorized: "); unauthorized {
+			registrationError = E.Extend(ErrUnauthorized, detail)
+		} else {
+			registrationError = E.New(cause)
+		}
 		if resultError.ShouldRetry() {
 			return nil, &protocol.RetryableError{
 				Err:   registrationError,

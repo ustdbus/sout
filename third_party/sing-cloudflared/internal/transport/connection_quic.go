@@ -59,6 +59,8 @@ type QUICConnection struct {
 	registrationResult  *protocol.RegistrationResult
 	onConnected         func()
 
+	LocallyManaged bool
+
 	serveCtx          context.Context
 	serveCancel       context.CancelFunc
 	registrationClose sync.Once
@@ -70,6 +72,7 @@ type QuicStreamHandle interface {
 	io.Reader
 	io.Writer
 	io.Closer
+	Context() context.Context
 	CancelRead(code quic.StreamErrorCode)
 	CancelWrite(code quic.StreamErrorCode)
 	SetWriteDeadline(t time.Time) error
@@ -127,7 +130,9 @@ func dialEdgeQUIC(
 		InitialPacketSize:     QuicInitialPacketSize(edgeAddr.IPVersion),
 	}
 
-	packetConn, err := createPacketConnForConnIndex(ctx, edgeAddr, tunnelDialer)
+	dialCtx, cancel := context.WithTimeout(ctx, EdgeDialTimeout)
+	packetConn, err := createPacketConnForConnIndex(dialCtx, edgeAddr, tunnelDialer)
+	cancel()
 	if err != nil {
 		return nil, nil, E.Cause(err, "dial UDP for QUIC edge")
 	}
@@ -271,9 +276,11 @@ func (q *QUICConnection) register(ctx context.Context, stream QuicStreamHandle) 
 	if err != nil {
 		return E.Cause(err, "register connection")
 	}
-	err = control.ValidateRegistrationResult(result)
-	if err != nil {
-		return err
+	if !q.LocallyManaged {
+		err = control.ValidateRegistrationResult(result)
+		if err != nil {
+			return err
+		}
 	}
 	q.registrationResult = result
 	if q.onConnected != nil {
@@ -312,7 +319,10 @@ func (q *QUICConnection) handleStream(ctx context.Context, stream QuicStreamHand
 			stream.CancelWrite(0)
 			return
 		}
-		handler.HandleDataStream(ctx, &nopCloserReadWriter{ReadWriteCloser: rwc}, request, q.connIndex)
+		streamCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(stream.Context(), cancel)()
+		handler.HandleDataStream(streamCtx, &nopCloserReadWriter{ReadWriteCloser: rwc}, request, q.connIndex)
 
 	case protocol.StreamTypeRPC:
 		handler.HandleRPCStreamWithSender(ctx, rwc, q.connIndex, q)

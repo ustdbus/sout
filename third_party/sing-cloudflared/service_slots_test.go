@@ -2,10 +2,12 @@ package cloudflared
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-cloudflared/internal/control"
 	"github.com/sagernet/sing-cloudflared/internal/discovery"
 	"github.com/sagernet/sing-cloudflared/internal/transport"
 	"github.com/sagernet/sing/common/logger"
@@ -148,5 +150,97 @@ func TestServiceSlotsSnapshotAndUpdate(t *testing.T) {
 	snaps, _ = GetTunnelSlotsSnapshot()
 	if !snaps[2].IsPrimary || snaps[2].Protocol != transport.ProtocolHTTP2 || snaps[2].IPVersion != 6 {
 		t.Fatalf("expected slot 2 reconfigured as HTTP2 IPv6 primary, got %+v", snaps[2])
+	}
+}
+
+func TestEdgeAddrPoolBalancesRegionsAndRespectsSlotIPOverride(t *testing.T) {
+	t.Parallel()
+
+	r1v6a := &discovery.EdgeAddr{IPVersion: 6, UDP: &net.UDPAddr{IP: net.ParseIP("2606:4700:a0::1"), Port: 7844}}
+	r1v6b := &discovery.EdgeAddr{IPVersion: 6, UDP: &net.UDPAddr{IP: net.ParseIP("2606:4700:a0::2"), Port: 7844}}
+	r1v4a := &discovery.EdgeAddr{IPVersion: 4, UDP: &net.UDPAddr{IP: net.IPv4(198, 41, 192, 1), Port: 7844}}
+	r2v6a := &discovery.EdgeAddr{IPVersion: 6, UDP: &net.UDPAddr{IP: net.ParseIP("2606:4700:a8::1"), Port: 7844}}
+	r2v6b := &discovery.EdgeAddr{IPVersion: 6, UDP: &net.UDPAddr{IP: net.ParseIP("2606:4700:a8::2"), Port: 7844}}
+	r2v4a := &discovery.EdgeAddr{IPVersion: 4, UDP: &net.UDPAddr{IP: net.IPv4(198, 41, 200, 1), Port: 7844}}
+
+	pool := newEdgeAddrPool([][]*discovery.EdgeAddr{
+		{r1v6a, r1v4a, r1v6b},
+		{r2v6a, r2v4a, r2v6b},
+	}, 0)
+
+	// 4 auto slots should balance across both regions with exclusive addresses.
+	a0 := pool.nextForSlot(0, 0, false)
+	a1 := pool.nextForSlot(1, 0, false)
+	a2 := pool.nextForSlot(2, 0, false)
+	a3 := pool.nextForSlot(3, 0, false)
+	seen := map[*discovery.EdgeAddr]bool{a0: true, a1: true, a2: true, a3: true}
+	if len(seen) != 4 {
+		t.Fatalf("expected 4 unique exclusive edge addrs, got %d", len(seen))
+	}
+	if a0 != r1v6a || a1 != r2v6a {
+		t.Fatalf("expected initial slots balanced across regions, got a0=%v a1=%v", a0, a1)
+	}
+
+	// Reconfiguring slot 0 to IPv4 (failed=false) must NOT mark region 0's IPv6 primary inactive.
+	a0v4 := pool.nextForSlot(0, 4, false)
+	if a0v4 == nil || a0v4.IPVersion != 4 {
+		t.Fatalf("expected IPv4 addr after slot IP override, got %v", a0v4)
+	}
+	if !pool.regions[0].primaryActive {
+		t.Fatal("expected non-failure slot reconfiguration to preserve region primaryActive")
+	}
+
+	// Failure on IPv6 primary in region 1 should switch region 1 to secondary IPv4.
+	nextAfterFail := pool.nextForSlot(1, 0, true)
+	if nextAfterFail == nil {
+		t.Fatal("expected fallback addr after failure")
+	}
+	if pool.regions[1].primaryActive {
+		t.Fatal("expected IPv6 failure in region 1 to switch region 1 to secondary IPv4")
+	}
+}
+
+func TestServiceStartFailsFastOnPermanentRejection(t *testing.T) {
+	restoreConnectionHooks(t)
+	originalDiscoverEdge := discoverEdge
+	defer func() {
+		discoverEdge = originalDiscoverEdge
+		SetDefaultTunnelSlots(nil, -1)
+	}()
+
+	discoverEdge = func(ctx context.Context, region string, controlDialer N.Dialer, controlResolver Resolver, tunnelResolver Resolver) ([][]*EdgeAddr, error) {
+		return [][]*EdgeAddr{{
+			{TCP: &net.TCPAddr{IP: net.IPv4(198, 41, 192, 10), Port: 7844}, UDP: &net.UDPAddr{IP: net.IPv4(198, 41, 192, 10), Port: 7844}, IPVersion: 4},
+		}}, nil
+	}
+	newQUICConnection = func(context.Context, *EdgeAddr, uint8, Credentials, uuid.UUID, string, []string, uint8, time.Duration, N.Dialer, func(), logger.ContextLogger) (*QUICConnection, error) {
+		return &QUICConnection{}, nil
+	}
+	permanentErr := &permanentRegistrationError{Err: errors.New("Unauthorized: Invalid tunnel secret")}
+	serveQUICConnection = func(*QUICConnection, context.Context, StreamHandler) error {
+		return permanentErr
+	}
+
+	svc := newTestService(t, testToken(t), protocolQUIC, 1)
+	err := svc.Start()
+	if !errors.Is(err, permanentErr) {
+		t.Fatalf("expected Start() to fail fast with permanent error, got %v", err)
+	}
+	if _, ok := GetTunnelSlotsSnapshot(); ok {
+		t.Fatal("expected failed Start() to unregister activeService")
+	}
+}
+
+func TestControlIsDuplicateConnectionErrorRecognizesUpstreamMessage(t *testing.T) {
+	t.Parallel()
+
+	if !control.IsDuplicateConnectionError(errors.New("already connected to this edge server")) {
+		t.Fatal("expected upstream EDUPCONN translated message to be recognized as duplicate connection")
+	}
+	if !control.IsDuplicateConnectionError(errors.New("register connection: EDUPCONN")) {
+		t.Fatal("expected raw EDUPCONN message to be recognized as duplicate connection")
+	}
+	if control.IsDuplicateConnectionError(errors.New("Unauthorized: bad token")) {
+		t.Fatal("unexpected match for unrelated error")
 	}
 }

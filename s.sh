@@ -493,7 +493,7 @@ BIN="/usr/local/bin/sout-server"
 WORK_DIR="/var/lib/sout"
 [[ ! -d "$WORK_DIR" && -d "/var/lib/fanout" ]] && WORK_DIR="/var/lib/fanout"
 DEFAULT_PORT=43322
-SOUT_VERSION="v5.2.7"
+SOUT_VERSION="v5.3.0"
 
 R='\033[31m'; G='\033[32m'; Y='\033[33m'; B='\033[34m'; D='\033[90m'; N='\033[0m'
 
@@ -964,7 +964,7 @@ show_info() {
   elif [[ -f "${WORK_DIR}/version" ]]; then
     cur_ver=$(cat "${WORK_DIR}/version" 2>/dev/null | tr -d ' \r\n')
   fi
-  [[ -z "$cur_ver" ]] && cur_ver="${SOUT_VERSION:-v5.2.7}"
+  [[ -z "$cur_ver" ]] && cur_ver="${SOUT_VERSION:-v5.3.0}"
 
   echo
   echo -e "  程序版本:    ${G}${cur_ver}${N}"
@@ -985,7 +985,7 @@ show_info() {
   fi
 
   if [[ "$cur_backend" == "sing-box" ]]; then
-    local sb_tag="内嵌 sing-box v1.14.3"
+    local sb_tag="内嵌 sing-box v1.14.9"
     local sb_active=false
     if [[ "$INIT_SYS" == "systemd" ]]; then
       [[ $(systemctl is-active sout 2>/dev/null || echo "") == "active" ]] && sb_active=true

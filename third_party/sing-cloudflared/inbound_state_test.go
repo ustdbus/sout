@@ -223,7 +223,7 @@ func TestSuperviseConnectionStopsOnPermanentRegistrationError(t *testing.T) {
 	serviceInstance.done.Add(1)
 	done := make(chan struct{})
 	go func() {
-		serviceInstance.superviseConnection(0, []*EdgeAddr{{}})
+		serviceInstance.superviseConnection(0, newEdgeAddrPool([][]*EdgeAddr{{{}}}, 0))
 		close(done)
 	}()
 
@@ -262,7 +262,7 @@ func TestSuperviseConnectionCancelsServiceOnNonRemoteManagedError(t *testing.T) 
 	serviceInstance.done.Add(1)
 	done := make(chan struct{})
 	go func() {
-		serviceInstance.superviseConnection(0, []*EdgeAddr{{}})
+		serviceInstance.superviseConnection(0, newEdgeAddrPool([][]*EdgeAddr{{{}}}, 0))
 		close(done)
 	}()
 
@@ -311,7 +311,7 @@ func TestSuperviseConnectionUsesRetryableDelayAndRotatesEdges(t *testing.T) {
 	done := make(chan struct{})
 	started := time.Now()
 	go func() {
-		serviceInstance.superviseConnection(0, []*EdgeAddr{edge1, edge2})
+		serviceInstance.superviseConnection(0, newEdgeAddrPool([][]*EdgeAddr{{edge1, edge2}}, 0))
 		close(done)
 	}()
 
@@ -382,7 +382,7 @@ func TestSuperviseConnectionSelfHealsOnEDUPCONN(t *testing.T) {
 	serviceInstance.done.Add(1)
 	done := make(chan struct{})
 	go func() {
-		serviceInstance.superviseConnection(0, []*EdgeAddr{edge1, edge2})
+		serviceInstance.superviseConnection(0, newEdgeAddrPool([][]*EdgeAddr{{edge1, edge2}}, 0))
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -469,7 +469,7 @@ func TestSuperviseConnectionSwitchesBackFromHTTP2ToQUICOnRecovery(t *testing.T) 
 	serviceInstance.done.Add(1)
 	done := make(chan struct{})
 	go func() {
-		serviceInstance.superviseConnection(0, []*EdgeAddr{edgeV6, edgeV4})
+		serviceInstance.superviseConnection(0, newEdgeAddrPool([][]*EdgeAddr{{edgeV6, edgeV4}}, 0))
 		close(done)
 	}()
 	t.Cleanup(func() {

@@ -40,7 +40,7 @@ var _ Panel = (*SingBox)(nil)
 func (sb *SingBox) Kind() string { return "sing-box" }
 
 func (sb *SingBox) Describe() string {
-	return "内嵌 sing-box v1.14.3"
+	return "内嵌 sing-box v1.14.9"
 }
 
 func (sb *SingBox) getEngine() *embeddedEngine {

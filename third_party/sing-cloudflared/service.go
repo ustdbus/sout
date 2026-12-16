@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -157,6 +159,7 @@ type Service struct {
 	icmpHandler      ICMPHandler
 	connContext      func(context.Context) context.Context
 	clientVersion    string
+	locallyManaged   *LocallyManagedOptions
 	credentials      protocol.Credentials
 	connectorID      uuid.UUID
 	haConnections    int
@@ -175,6 +178,8 @@ type Service struct {
 	tunnelDialer     N.Dialer
 	controlResolver  Resolver
 	tunnelResolver   Resolver
+
+	credentialsAccess sync.Mutex
 
 	connectionAccess sync.Mutex
 	connections      []io.Closer
@@ -198,6 +203,7 @@ type Service struct {
 
 type connectionState struct {
 	protocol           string
+	activeProtocol     string
 	retries            uint8
 	replaceExisting    bool
 	hasConnected       bool
@@ -225,17 +231,40 @@ func connectionRetryDecision(err error) (retry bool, cancelAll bool) {
 }
 
 func NewService(options ServiceOptions) (*Service, error) {
-	if options.Token == "" {
-		return nil, E.New("missing token")
-	}
-	credentials, err := parseToken(options.Token)
-	if err != nil {
-		return nil, E.Cause(err, "parse token")
-	}
-
+	var (
+		credentials   protocol.Credentials
+		configManager *config.ConfigManager
+		err           error
+	)
 	haConnections := options.HAConnections
-	if haConnections <= 0 {
-		haConnections = 4
+	if options.LocallyManaged != nil {
+		if options.Token != "" {
+			return nil, E.New("token and locally managed tunnel are mutually exclusive")
+		}
+		if options.LocallyManaged.Credentials != nil {
+			credentials = *options.LocallyManaged.Credentials
+		} else if options.LocallyManaged.Renew == nil {
+			return nil, E.New("missing credentials")
+		}
+		if haConnections <= 0 {
+			haConnections = 1
+		}
+		configManager, err = config.NewLocalConfigManager(options.LocallyManaged.Service)
+	} else {
+		if options.Token == "" {
+			return nil, E.New("missing token")
+		}
+		credentials, err = parseToken(options.Token)
+		if err != nil {
+			return nil, E.Cause(err, "parse token")
+		}
+		if haConnections <= 0 {
+			haConnections = 4
+		}
+		configManager, err = config.NewConfigManager()
+	}
+	if err != nil {
+		return nil, E.Cause(err, "build cloudflared runtime config")
 	}
 
 	serviceLogger := options.Logger
@@ -270,11 +299,6 @@ func NewService(options ServiceOptions) (*Service, error) {
 		gracePeriod = 30 * time.Second
 	}
 
-	configManager, err := config.NewConfigManager()
-	if err != nil {
-		return nil, E.Cause(err, "build cloudflared runtime config")
-	}
-
 	controlDialer := options.ControlDialer
 	if controlDialer == nil {
 		controlDialer = N.SystemDialer
@@ -282,6 +306,10 @@ func NewService(options ServiceOptions) (*Service, error) {
 	tunnelDialer := options.TunnelDialer
 	if tunnelDialer == nil {
 		tunnelDialer = N.SystemDialer
+	}
+	var featureResolver transport.TXTResolver = net.DefaultResolver
+	if options.ControlResolver != nil {
+		featureResolver = options.ControlResolver
 	}
 
 	region := options.Region
@@ -307,6 +335,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		icmpHandler:       options.ICMPHandler,
 		connContext:       options.ConnContext,
 		clientVersion:     clientVersion,
+		locallyManaged:    options.LocallyManaged,
 		credentials:       credentials,
 		connectorID:       uuid.New(),
 		haConnections:     haConnections,
@@ -316,7 +345,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		region:            region,
 		edgeIPVersion:     edgeIPVersion,
 		datagramVersion:   datagramVersion,
-		featureSelector:   transport.NewFeatureSelector(credentials.AccountTag, datagramVersion),
+		featureSelector:   transport.NewFeatureSelector(credentials.AccountTag, datagramVersion, featureResolver),
 		gracePeriod:       gracePeriod,
 		configManager:     configManager,
 		flowLimiter:       &datagram.FlowLimiter{},
@@ -335,54 +364,83 @@ func NewService(options ServiceOptions) (*Service, error) {
 	}, nil
 }
 
-func (s *Service) Start() error {
+func (s *Service) Start() (err error) {
+	defer func() {
+		if err != nil {
+			unregisterActiveService(s)
+			s.cancel()
+		}
+	}()
 	registerActiveService(s)
 	s.logger.Info("starting Cloudflare Tunnel with ", s.haConnections, " HA connections")
 	s.featureSelector.Start(s.ctx)
+
+	if s.locallyManaged != nil && s.currentCredentials().TunnelID == uuid.Nil {
+		err := s.renewCredentials(uuid.Nil)
+		if err != nil {
+			return err
+		}
+	}
 
 	regions, err := discoverEdge(s.ctx, s.region, s.controlDialer, s.controlResolver, s.tunnelResolver)
 	if err != nil {
 		return E.Cause(err, "discover edge")
 	}
-	regions = discovery.FilterByIPVersion(regions, s.edgeIPVersion)
-	edgeAddrs := flattenRegions(regions)
-	if len(edgeAddrs) == 0 {
+	pool := newEdgeAddrPool(regions, s.edgeIPVersion)
+	availableAddrs := pool.availableAddrs()
+	if hasAnySlotIPVersionOverride(s.haConnections) {
+		availableAddrs = pool.totalAddrs()
+	}
+	if availableAddrs == 0 {
 		return E.New("no edge addresses available")
 	}
-	if cappedHAConnections := effectiveHAConnections(s.haConnections, len(edgeAddrs)); cappedHAConnections != s.haConnections {
+	if cappedHAConnections := effectiveHAConnections(s.haConnections, availableAddrs); cappedHAConnections != s.haConnections {
 		s.logger.Info("requested ", s.haConnections, " HA connections but only ", cappedHAConnections, " edge addresses are available")
 		s.haConnections = cappedHAConnections
 	}
 
 	for connIndex := 0; connIndex < s.haConnections; connIndex++ {
-		s.initializeConnectionState(uint8(connIndex))
+		idx := uint8(connIndex)
+		s.initializeConnectionState(idx)
 		s.done.Add(1)
-		go s.superviseConnection(uint8(connIndex), edgeAddrs)
+		stopped := make(chan error, 1)
+		go func() {
+			stopped <- s.superviseConnection(idx, pool)
+		}()
 		select {
 		case readyConnIndex := <-s.connectedNotify:
-			if readyConnIndex != uint8(connIndex) {
+			if readyConnIndex != idx {
 				s.logger.Debug("received unexpected ready notification for connection ", readyConnIndex)
 			}
 		case <-time.After(firstConnectionReadyTimeout):
-		case <-s.ctx.Done():
-			if connIndex == 0 {
+		case err := <-stopped:
+			if err == nil {
 				return s.ctx.Err()
 			}
-			return nil
+			s.connectedAccess.Lock()
+			connected := len(s.connectedIndices) > 0
+			s.connectedAccess.Unlock()
+			if !connected || s.ctx.Err() != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 func (s *Service) notifyConnected(connIndex uint8, connProtocol string) {
+	slotCfg := getSlotOverride(connIndex)
 	s.stateAccess.Lock()
 	s.ensureConnectionStateLocked(connIndex)
 	state := s.connectionStates[connIndex]
 	state.retries = 0
-	if connProtocol != "" {
-		state.protocol = connProtocol
-	} else if state.protocol == "" {
+	if slotCfg.Protocol == transport.ProtocolQUIC || slotCfg.Protocol == transport.ProtocolHTTP2 {
+		state.protocol = slotCfg.Protocol
+	} else {
 		state.protocol = s.currentProtocol()
+	}
+	if connProtocol != "" {
+		state.activeProtocol = connProtocol
 	}
 	state.hasConnected = true
 	state.currentlyConnected = true
@@ -436,6 +494,7 @@ const (
 	backoffBaseTime             = time.Second
 	backoffMaxTime              = 2 * time.Minute
 	firstConnectionReadyTimeout = 15 * time.Second
+	edgePrimaryRetryTimeout     = 10 * time.Minute
 )
 
 func pickEdgeAddrIndex(edgeAddrs []*discovery.EdgeAddr, current int, preferredIPVer int) int {
@@ -488,6 +547,7 @@ func (s *Service) clearConnectionRunning(connIndex uint8) {
 	s.ensureConnectionStateLocked(connIndex)
 	st := s.connectionStates[connIndex]
 	st.currentlyConnected = false
+	st.activeProtocol = ""
 	st.cancelConn = nil
 	s.connectionStates[connIndex] = st
 	s.stateAccess.Unlock()
@@ -542,7 +602,10 @@ func (s *Service) snapshotSlots(overrides [4]TunnelSlotConfig, prefPrimary int) 
 	anyConnected := false
 	for i := 0; i < count; i++ {
 		st := states[i]
-		proto := st.protocol
+		proto := st.activeProtocol
+		if proto == "" {
+			proto = st.protocol
+		}
 		if proto == "" {
 			proto = globalProto
 		}
@@ -598,20 +661,23 @@ func (s *Service) snapshotSlots(overrides [4]TunnelSlotConfig, prefPrimary int) 
 	return res
 }
 
-func (s *Service) superviseConnection(connIndex uint8, edgeAddrs []*discovery.EdgeAddr) {
+func (s *Service) superviseConnection(connIndex uint8, pool *edgeAddrPool) error {
 	defer s.done.Done()
+	defer pool.release(connIndex)
 
-	edgeIndex := initialEdgeAddrIndex(connIndex, len(edgeAddrs))
+	slotCfg := getSlotOverride(connIndex)
+	edgeAddr := pool.nextForSlot(connIndex, slotCfg.IPVersion, false)
 	for {
 		select {
 		case <-s.ctx.Done():
-			return
+			return nil
 		default:
 		}
 
-		slotCfg := getSlotOverride(connIndex)
-		edgeIndex = pickEdgeAddrIndex(edgeAddrs, edgeIndex, slotCfg.IPVersion)
-		edgeAddr := edgeAddrs[edgeIndex]
+		slotCfg = getSlotOverride(connIndex)
+		if edgeAddr == nil || (slotCfg.IPVersion != 0 && edgeAddr.IPVersion != slotCfg.IPVersion && pool.hasIPVersion(slotCfg.IPVersion)) {
+			edgeAddr = pool.nextForSlot(connIndex, slotCfg.IPVersion, false)
+		}
 		state := s.connectionState(connIndex)
 		servingProtocol := state.protocol
 		if slotCfg.Protocol == transport.ProtocolQUIC || slotCfg.Protocol == transport.ProtocolHTTP2 {
@@ -624,15 +690,15 @@ func (s *Service) superviseConnection(connIndex uint8, edgeAddrs []*discovery.Ed
 			s.stateAccess.Unlock()
 		}
 		wasReplacing := state.replaceExisting || state.hasConnected
+		tunnelID := s.currentCredentials().TunnelID
 
 		connCtx, cancelConn := context.WithCancelCause(s.ctx)
 		s.setConnectionRunning(connIndex, formatEdgeAddr(edgeAddr, servingProtocol), edgeAddr.IPVersion, cancelConn)
 
-		var recoveredEdgeIndex atomic.Int32
-		recoveredEdgeIndex.Store(-1)
+		var recoveredEdge atomic.Pointer[discovery.EdgeAddr]
 		var waitProbe func()
 		if servingProtocol == transport.ProtocolHTTP2 && s.currentProtocol() == transport.ProtocolQUIC && slotCfg.Protocol != transport.ProtocolHTTP2 {
-			waitProbe = s.startQUICRecoveryProbe(connCtx, cancelConn, connIndex, edgeAddrs, edgeIndex, &recoveredEdgeIndex)
+			waitProbe = s.startQUICRecoveryProbe(connCtx, cancelConn, connIndex, pool, edgeAddr, slotCfg.IPVersion, &recoveredEdge)
 		}
 
 		err := s.safeServeConnectionContext(connCtx, connIndex, edgeAddr)
@@ -643,35 +709,45 @@ func (s *Service) superviseConnection(connIndex uint8, edgeAddrs []*discovery.Ed
 		}
 
 		if s.ctx.Err() != nil {
-			return
+			return nil
 		}
 		if errors.Is(context.Cause(connCtx), errSlotReconfigured) {
+			slotCfg = getSlotOverride(connIndex)
+			edgeAddr = pool.nextForSlot(connIndex, slotCfg.IPVersion, false)
 			continue
 		}
 		if errors.Is(context.Cause(connCtx), errSwitchBackToQUIC) {
 			s.resetConnectionToQUIC(connIndex)
-			if idx := int(recoveredEdgeIndex.Load()); idx >= 0 && idx < len(edgeAddrs) {
-				edgeIndex = idx
+			if target := recoveredEdge.Load(); target != nil {
+				edgeAddr = pool.acquire(connIndex, target)
 			}
 			continue
 		}
 		if err == nil {
-			return
+			return nil
+		}
+		if s.locallyManaged != nil && s.locallyManaged.Renew != nil && errors.Is(err, control.ErrUnauthorized) {
+			s.logger.Warn("tunnel ", tunnelID, " rejected: ", err)
+			err = s.renewCredentials(tunnelID)
+			if err == nil {
+				continue
+			}
 		}
 		retry, cancelAll := connectionRetryDecision(err)
 		if cancelAll {
 			s.logger.Error("connection ", connIndex, " failed permanently: ", err)
 			s.cancel()
-			return
+			return err
 		}
 		if !retry {
 			s.logger.Error("connection ", connIndex, " failed permanently: ", err)
-			return
+			return err
 		}
 
 		isDuplicateErr := control.IsDuplicateConnectionError(err)
 		retries, switchedProtocol, switched := s.recordConnectionFailure(connIndex, err)
-		edgeIndex = rotateEdgeAddrIndex(edgeIndex, len(edgeAddrs))
+		slotCfg = getSlotOverride(connIndex)
+		edgeAddr = pool.nextForSlot(connIndex, slotCfg.IPVersion, true)
 		backoff := backoffDuration(int(retries))
 		if isDuplicateErr {
 			if !wasReplacing {
@@ -692,7 +768,7 @@ func (s *Service) superviseConnection(connIndex uint8, edgeAddrs []*discovery.Ed
 		select {
 		case <-time.After(backoff):
 		case <-s.ctx.Done():
-			return
+			return nil
 		}
 	}
 }
@@ -701,11 +777,13 @@ func (s *Service) startQUICRecoveryProbe(
 	ctx context.Context,
 	cancelConn context.CancelCauseFunc,
 	connIndex uint8,
-	edgeAddrs []*discovery.EdgeAddr,
-	currentEdgeIndex int,
-	recoveredEdgeIndex *atomic.Int32,
+	pool *edgeAddrPool,
+	currentEdge *discovery.EdgeAddr,
+	preferredIPVer int,
+	recoveredEdge *atomic.Pointer[discovery.EdgeAddr],
 ) func() {
-	if len(edgeAddrs) == 0 {
+	candidates := pool.probeCandidates(preferredIPVer, currentEdge)
+	if len(candidates) == 0 {
 		return func() {}
 	}
 	var wg sync.WaitGroup
@@ -719,7 +797,7 @@ func (s *Service) startQUICRecoveryProbe(
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 
-		probeStart := currentEdgeIndex
+		probeStart := 0
 		for {
 			select {
 			case <-ctx.Done():
@@ -728,19 +806,19 @@ func (s *Service) startQUICRecoveryProbe(
 			}
 
 			_, features := s.currentConnectionFeatures()
-			for offset := 0; offset < len(edgeAddrs); offset++ {
+			for offset := 0; offset < len(candidates); offset++ {
 				if ctx.Err() != nil {
 					return
 				}
-				idx := (probeStart + offset) % len(edgeAddrs)
-				if err := probeQUICEdge(ctx, edgeAddrs[idx], features, s.tunnelDialer); err == nil {
-					recoveredEdgeIndex.Store(int32(idx))
-					s.logger.Info("connection ", connIndex, " QUIC reachability recovered on ", edgeAddrs[idx].UDP, ", switching back to QUIC")
+				candidate := candidates[(probeStart+offset)%len(candidates)]
+				if err := probeQUICEdge(ctx, candidate, features, s.tunnelDialer); err == nil {
+					recoveredEdge.Store(candidate)
+					s.logger.Info("connection ", connIndex, " QUIC reachability recovered on ", candidate.UDP, ", switching back to QUIC")
 					cancelConn(errSwitchBackToQUIC)
 					return
 				}
 			}
-			probeStart = rotateEdgeAddrIndex(probeStart, len(edgeAddrs))
+			probeStart = (probeStart + 1) % len(candidates)
 			timer.Reset(interval)
 		}
 	}()
@@ -797,7 +875,7 @@ func (s *Service) serveQUICContext(ctx context.Context, connIndex uint8, edgeAdd
 
 	connection, err := newQUICConnection(
 		ctx, edgeAddr, connIndex,
-		s.credentials, s.connectorID, datagramVersion,
+		s.currentCredentials(), s.connectorID, datagramVersion,
 		features, numPreviousAttempts, s.gracePeriod, s.tunnelDialer, func() {
 			s.notifyConnected(connIndex, transport.ProtocolQUIC)
 		}, s.logger,
@@ -805,6 +883,7 @@ func (s *Service) serveQUICContext(ctx context.Context, connIndex uint8, edgeAdd
 	if err != nil {
 		return E.Cause(err, "create QUIC connection")
 	}
+	connection.LocallyManaged = s.locallyManaged != nil
 	connection.SetReplaceExisting(replaceExisting)
 
 	s.trackConnection(connection)
@@ -829,13 +908,14 @@ func (s *Service) serveHTTP2Context(ctx context.Context, connIndex uint8, edgeAd
 
 	connection, err := newHTTP2Connection(
 		ctx, edgeAddr, connIndex,
-		s.credentials, s.connectorID,
+		s.currentCredentials(), s.connectorID,
 		features, numPreviousAttempts, s.gracePeriod, s.tunnelDialer,
 		&http2HandlerAdapter{service: s, connIndex: connIndex}, s.logger,
 	)
 	if err != nil {
 		return E.Cause(err, "create HTTP/2 connection")
 	}
+	connection.LocallyManaged = s.locallyManaged != nil
 	connection.SetReplaceExisting(replaceExisting)
 
 	s.trackConnection(connection)
@@ -971,38 +1051,405 @@ func backoffDuration(retries int) time.Duration {
 	return backoff/2 + jitter
 }
 
-func initialEdgeAddrIndex(connIndex uint8, size int) int {
-	if size <= 1 {
-		return 0
-	}
-	return int(connIndex) % size
-}
-
-func rotateEdgeAddrIndex(current int, size int) int {
-	if size <= 1 {
-		return 0
-	}
-	return (current + 1) % size
-}
-
-func flattenRegions(regions [][]*discovery.EdgeAddr) []*discovery.EdgeAddr {
-	total := 0
-	maxLen := 0
-	for _, region := range regions {
-		total += len(region)
-		if len(region) > maxLen {
-			maxLen = len(region)
+func hasAnySlotIPVersionOverride(count int) bool {
+	slotRegistryMu.Lock()
+	defer slotRegistryMu.Unlock()
+	limit := min(count, len(slotOverrides))
+	for i := 0; i < limit; i++ {
+		if slotOverrides[i].IPVersion == 4 || slotOverrides[i].IPVersion == 6 {
+			return true
 		}
 	}
-	result := make([]*discovery.EdgeAddr, 0, total)
-	for idx := 0; idx < maxLen; idx++ {
-		for _, region := range regions {
-			if idx < len(region) {
-				result = append(result, region[idx])
+	return false
+}
+
+type edgeAddrPool struct {
+	access       sync.Mutex
+	regions      []edgeAddrRegion
+	regionCursor int
+	usedBy       map[*discovery.EdgeAddr]uint8
+	slotAddr     map[uint8]*discovery.EdgeAddr
+	addrUsers    map[*discovery.EdgeAddr]int
+}
+
+type edgeAddrRegion struct {
+	primary        edgeAddrSet
+	secondary      edgeAddrSet
+	primaryActive  bool
+	primaryTimeout time.Time
+}
+
+type edgeAddrSet struct {
+	addrs  []*discovery.EdgeAddr
+	cursor int
+}
+
+func newEdgeAddrPool(regions [][]*discovery.EdgeAddr, edgeIPVersion int) *edgeAddrPool {
+	regions = discovery.FilterByIPVersion(regions, edgeIPVersion)
+	poolRegions := make([]edgeAddrRegion, 0, len(regions))
+	for _, region := range regions {
+		if len(region) == 0 {
+			continue
+		}
+		primaryVersion := region[0].IPVersion
+		var primary, secondary []*discovery.EdgeAddr
+		for _, addr := range region {
+			if addr.IPVersion == primaryVersion {
+				primary = append(primary, addr)
+			} else {
+				secondary = append(secondary, addr)
+			}
+		}
+		poolRegions = append(poolRegions, edgeAddrRegion{
+			primary:       edgeAddrSet{addrs: primary},
+			secondary:     edgeAddrSet{addrs: secondary},
+			primaryActive: true,
+		})
+	}
+	return &edgeAddrPool{
+		regions:   poolRegions,
+		usedBy:    make(map[*discovery.EdgeAddr]uint8),
+		slotAddr:  make(map[uint8]*discovery.EdgeAddr),
+		addrUsers: make(map[*discovery.EdgeAddr]int),
+	}
+}
+
+func (r *edgeAddrRegion) activeSet() *edgeAddrSet {
+	if r.primaryActive {
+		return &r.primary
+	}
+	return &r.secondary
+}
+
+func (r *edgeAddrRegion) inactiveSet() *edgeAddrSet {
+	if r.primaryActive {
+		return &r.secondary
+	}
+	return &r.primary
+}
+
+func (r *edgeAddrRegion) setForIPVersion(ipVersion int) *edgeAddrSet {
+	if len(r.primary.addrs) > 0 && r.primary.addrs[0].IPVersion == ipVersion {
+		return &r.primary
+	}
+	if len(r.secondary.addrs) > 0 && r.secondary.addrs[0].IPVersion == ipVersion {
+		return &r.secondary
+	}
+	return nil
+}
+
+func (p *edgeAddrPool) isInUseLocked(addr *discovery.EdgeAddr) bool {
+	return p.addrUsers[addr] > 0
+}
+
+func (p *edgeAddrPool) occupyLocked(connIndex uint8, addr *discovery.EdgeAddr) {
+	if addr == nil {
+		return
+	}
+	p.slotAddr[connIndex] = addr
+	p.addrUsers[addr]++
+	if _, exists := p.usedBy[addr]; !exists {
+		p.usedBy[addr] = connIndex
+	}
+}
+
+func (p *edgeAddrPool) releaseLocked(connIndex uint8) *discovery.EdgeAddr {
+	previous, exists := p.slotAddr[connIndex]
+	if !exists {
+		return nil
+	}
+	delete(p.slotAddr, connIndex)
+	if previous == nil {
+		return nil
+	}
+	if p.addrUsers[previous] <= 1 {
+		delete(p.addrUsers, previous)
+		delete(p.usedBy, previous)
+	} else {
+		p.addrUsers[previous]--
+		if owner, ok := p.usedBy[previous]; ok && owner == connIndex {
+			delete(p.usedBy, previous)
+			for slot, addr := range p.slotAddr {
+				if addr == previous {
+					p.usedBy[previous] = slot
+					break
+				}
 			}
 		}
 	}
-	return result
+	return previous
+}
+
+func (p *edgeAddrPool) regionUsedLocked(region *edgeAddrRegion) int {
+	var used int
+	for _, addr := range region.primary.addrs {
+		used += p.addrUsers[addr]
+	}
+	for _, addr := range region.secondary.addrs {
+		used += p.addrUsers[addr]
+	}
+	return used
+}
+
+func (p *edgeAddrPool) availableAddrs() int {
+	p.access.Lock()
+	defer p.access.Unlock()
+	var available int
+	for index := range p.regions {
+		for _, addr := range p.regions[index].activeSet().addrs {
+			if !p.isInUseLocked(addr) {
+				available++
+			}
+		}
+	}
+	return available
+}
+
+func (p *edgeAddrPool) totalAddrs() int {
+	p.access.Lock()
+	defer p.access.Unlock()
+	var total int
+	for index := range p.regions {
+		total += len(p.regions[index].primary.addrs) + len(p.regions[index].secondary.addrs)
+	}
+	return total
+}
+
+func (p *edgeAddrPool) hasIPVersion(ipVersion int) bool {
+	if ipVersion != 4 && ipVersion != 6 {
+		return false
+	}
+	p.access.Lock()
+	defer p.access.Unlock()
+	for index := range p.regions {
+		if set := p.regions[index].setForIPVersion(ipVersion); set != nil && len(set.addrs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *edgeAddrPool) release(connIndex uint8) {
+	p.access.Lock()
+	defer p.access.Unlock()
+	p.releaseLocked(connIndex)
+}
+
+func (p *edgeAddrPool) acquire(connIndex uint8, target *discovery.EdgeAddr) *discovery.EdgeAddr {
+	p.access.Lock()
+	defer p.access.Unlock()
+	p.releaseLocked(connIndex)
+	if target != nil {
+		p.occupyLocked(connIndex, target)
+	}
+	return target
+}
+
+func (p *edgeAddrPool) probeCandidates(preferredIPVer int, current *discovery.EdgeAddr) []*discovery.EdgeAddr {
+	p.access.Lock()
+	defer p.access.Unlock()
+
+	seen := make(map[*discovery.EdgeAddr]struct{})
+	var all []*discovery.EdgeAddr
+	addUnique := func(addr *discovery.EdgeAddr) {
+		if addr == nil {
+			return
+		}
+		if _, ok := seen[addr]; ok {
+			return
+		}
+		seen[addr] = struct{}{}
+		all = append(all, addr)
+	}
+
+	if preferredIPVer == 4 || preferredIPVer == 6 {
+		for index := range p.regions {
+			if set := p.regions[index].setForIPVersion(preferredIPVer); set != nil {
+				for _, addr := range set.addrs {
+					addUnique(addr)
+				}
+			}
+		}
+	}
+	if len(all) == 0 {
+		maxLen := 0
+		for index := range p.regions {
+			region := &p.regions[index]
+			if l := max(len(region.primary.addrs), len(region.secondary.addrs)); l > maxLen {
+				maxLen = l
+			}
+		}
+		for idx := 0; idx < maxLen; idx++ {
+			for index := range p.regions {
+				region := &p.regions[index]
+				if idx < len(region.primary.addrs) {
+					addUnique(region.primary.addrs[idx])
+				}
+				if idx < len(region.secondary.addrs) {
+					addUnique(region.secondary.addrs[idx])
+				}
+			}
+		}
+	}
+	if current != nil {
+		for i, addr := range all {
+			if addr == current {
+				if i > 0 {
+					all = append(all[i:], all[:i]...)
+				}
+				break
+			}
+		}
+	}
+	return all
+}
+
+func (p *edgeAddrPool) next(connIndex uint8) *discovery.EdgeAddr {
+	return p.nextForSlot(connIndex, 0, true)
+}
+
+func (p *edgeAddrPool) nextForSlot(connIndex uint8, preferredIPVer int, failed bool) *discovery.EdgeAddr {
+	p.access.Lock()
+	defer p.access.Unlock()
+	now := time.Now()
+	previous := p.releaseLocked(connIndex)
+	failedRegion := -1
+	if failed && previous != nil {
+		for index := range p.regions {
+			region := &p.regions[index]
+			inPrimary := slices.Contains(region.primary.addrs, previous)
+			inSecondary := !inPrimary && slices.Contains(region.secondary.addrs, previous)
+			if !inPrimary && !inSecondary {
+				continue
+			}
+			failedRegion = index
+			if region.primaryActive {
+				if inPrimary && previous.IPVersion == 6 && len(region.secondary.addrs) > 0 {
+					region.primaryActive = false
+					region.primaryTimeout = now.Add(edgePrimaryRetryTimeout)
+				}
+			} else if previous.IPVersion == 4 || !now.Before(region.primaryTimeout) {
+				region.primaryActive = true
+				region.primaryTimeout = time.Time{}
+			}
+			break
+		}
+	}
+	for index := range p.regions {
+		region := &p.regions[index]
+		if !region.primaryActive && !region.primaryTimeout.IsZero() && !now.Before(region.primaryTimeout) {
+			region.primaryActive = true
+			region.primaryTimeout = time.Time{}
+		}
+	}
+
+	var (
+		selected       *discovery.EdgeAddr
+		selectedSet    *edgeAddrSet
+		selectedIndex  int
+		selectedRegion int
+		selectedUsed   int
+		selectedFailed bool
+	)
+
+	selectFrom := func(getSet func(*edgeAddrRegion) *edgeAddrSet, excludePrevious bool, allowShared bool) {
+		var selectedAddrUsers int
+		for offset := range p.regions {
+			regionIndex := (p.regionCursor + offset) % len(p.regions)
+			region := &p.regions[regionIndex]
+			set := getSet(region)
+			if set == nil || len(set.addrs) == 0 {
+				continue
+			}
+			used := p.regionUsedLocked(region)
+			var (
+				candidate      *discovery.EdgeAddr
+				candidateIndex int
+				candidateUsers int
+			)
+			for addrOffset := range set.addrs {
+				index := (set.cursor + addrOffset) % len(set.addrs)
+				addr := set.addrs[index]
+				if excludePrevious && addr == previous {
+					continue
+				}
+				users := p.addrUsers[addr]
+				if !allowShared && users > 0 {
+					continue
+				}
+				if candidate == nil || users < candidateUsers {
+					candidate = addr
+					candidateIndex = index
+					candidateUsers = users
+					if users == 0 {
+						break
+					}
+				}
+			}
+			if candidate == nil {
+				continue
+			}
+			fromFailedRegion := regionIndex == failedRegion
+			better := selected == nil
+			if !better {
+				if allowShared && candidateUsers != selectedAddrUsers {
+					better = candidateUsers < selectedAddrUsers
+				} else {
+					better = used < selectedUsed || (used == selectedUsed && selectedFailed && !fromFailedRegion)
+				}
+			}
+			if better {
+				selected = candidate
+				selectedSet = set
+				selectedIndex = candidateIndex
+				selectedRegion = regionIndex
+				selectedUsed = used
+				selectedFailed = fromFailedRegion
+				selectedAddrUsers = candidateUsers
+			}
+		}
+	}
+
+	if preferredIPVer == 4 || preferredIPVer == 6 {
+		prefSet := func(r *edgeAddrRegion) *edgeAddrSet { return r.setForIPVersion(preferredIPVer) }
+		selectFrom(prefSet, true, false)
+		if selected == nil {
+			selectFrom(prefSet, false, false)
+		}
+		if selected == nil {
+			selectFrom(prefSet, true, true)
+		}
+		if selected == nil {
+			selectFrom(prefSet, false, true)
+		}
+	}
+
+	if selected == nil {
+		activeSetFn := func(r *edgeAddrRegion) *edgeAddrSet { return r.activeSet() }
+		selectFrom(activeSetFn, true, false)
+		if selected == nil {
+			selectFrom(activeSetFn, false, false)
+		}
+		if selected == nil {
+			inactiveSetFn := func(r *edgeAddrRegion) *edgeAddrSet { return r.inactiveSet() }
+			selectFrom(inactiveSetFn, true, false)
+		}
+		if selected == nil {
+			inactiveSetFn := func(r *edgeAddrRegion) *edgeAddrSet { return r.inactiveSet() }
+			selectFrom(inactiveSetFn, false, false)
+		}
+	}
+
+	if selected == nil {
+		selected = previous
+	} else {
+		selectedSet.cursor = (selectedIndex + 1) % len(selectedSet.addrs)
+		p.regionCursor = (selectedRegion + 1) % len(p.regions)
+	}
+	if selected != nil {
+		p.occupyLocked(connIndex, selected)
+	}
+	return selected
 }
 
 func effectiveHAConnections(requested, available int) int {

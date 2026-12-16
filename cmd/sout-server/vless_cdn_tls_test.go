@@ -480,17 +480,17 @@ func TestEmbeddedSingBox_ValidatesVlessCdnTLSConfig(t *testing.T) {
 
 	opt, err := decodeSingBoxOptions[option.Options](ctx, rawCfg)
 	if err != nil {
-		t.Fatalf("sing-box v1.14.3 解析 vless-cdn-tls 配置失败: %v", err)
+		t.Fatalf("sing-box v1.14.9 解析 vless-cdn-tls 配置失败: %v", err)
 	}
 	instance, err := sbox.New(sbox.Options{
 		Context: ctx,
 		Options: opt,
 	})
 	if err != nil {
-		t.Fatalf("sing-box v1.14.3 创建 vless-cdn-tls 实例失败: %v", err)
+		t.Fatalf("sing-box v1.14.9 创建 vless-cdn-tls 实例失败: %v", err)
 	}
 	if err := instance.Start(); err != nil {
-		t.Fatalf("sing-box v1.14.3 启动 vless-cdn-tls 入站失败: %v", err)
+		t.Fatalf("sing-box v1.14.9 启动 vless-cdn-tls 入站失败: %v", err)
 	}
 	defer instance.Close()
 
