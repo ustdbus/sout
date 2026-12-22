@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -8,10 +9,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"path/filepath"
 )
 
 // RingLogBuffer 内存环形日志缓冲区，保存最近的日志行，确保无 systemd 环境也能查看日志
@@ -21,12 +22,45 @@ type RingLogBuffer struct {
 	maxLines int
 }
 
-// isIgnoredLogLine 过滤高频良性噪声（例如客户端断连导致的 EOF 伪报错），避免内存膨胀与日志误导
+// stripANSI 去除日志行中的 ANSI 颜色转义序列（如 \x1b[31m），避免干扰精确匹配
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) && !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z')) {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// isRootPathProbeNoise 判断是否为 CDN 探活或扫描器访问根路径 "/" 触发的 WebSocket 良性噪声。
+// 仅精准匹配行尾为 ": bad path: /" 的入站报错，保留非根路径（如 ": bad path: /wrong"）以便排错。
+func isRootPathProbeNoise(line string) bool {
+	if !strings.Contains(line, "bad path:") || !strings.Contains(line, "inbound/") {
+		return false
+	}
+	trimmed := strings.TrimSpace(stripANSI(line))
+	return strings.HasSuffix(trimmed, ": bad path: /")
+}
+
+// isIgnoredLogLine 过滤高频良性噪声（例如客户端断连导致的 EOF 伪报错、根路径 "/" 探活刷屏），避免内存膨胀与日志误导
 func isIgnoredLogLine(line string) bool {
 	if strings.Contains(line, "mux connection closed: read frame header: EOF") {
 		return true
 	}
 	if strings.Contains(line, "inbound/cloudflared") && (strings.Contains(line, "EOF") || strings.Contains(line, "connection reset")) {
+		return true
+	}
+	if isRootPathProbeNoise(line) {
 		return true
 	}
 	return false
@@ -200,15 +234,75 @@ func logFileWriter(stream *os.File) io.Writer {
 	return w
 }
 
+const maxFilteredLineBufferBytes = 64 * 1024
+
 type filteredLogWriter struct {
-	dst io.Writer
+	mu      sync.Mutex
+	dst     io.Writer
+	pending []byte
 }
 
-func (w filteredLogWriter) Write(p []byte) (int, error) {
-	if isIgnoredLogLine(string(p)) {
-		return len(p), nil
+func newFilteredLogWriter(dst io.Writer) *filteredLogWriter {
+	return &filteredLogWriter{dst: dst}
+}
+
+func (w *filteredLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(p) == 0 {
+		return 0, nil
 	}
-	return w.dst.Write(p)
+	w.pending = append(w.pending, p...)
+
+	var out []byte
+	for {
+		idx := bytes.IndexByte(w.pending, '\n')
+		if idx < 0 {
+			break
+		}
+		lineBytes := w.pending[:idx+1]
+		if !isIgnoredLogLine(string(lineBytes)) {
+			out = append(out, lineBytes...)
+		}
+		w.pending = w.pending[idx+1:]
+	}
+
+	if len(w.pending) > maxFilteredLineBufferBytes {
+		if !isIgnoredLogLine(string(w.pending)) {
+			out = append(out, w.pending...)
+		}
+		w.pending = nil
+	} else if len(w.pending) == 0 {
+		w.pending = nil
+	} else if cap(w.pending) > 4096 && len(w.pending) < 1024 {
+		// 回收因大块写入膨胀的底层切片容量
+		rem := make([]byte, len(w.pending))
+		copy(rem, w.pending)
+		w.pending = rem
+	}
+
+	if len(out) > 0 {
+		if _, err := w.dst.Write(out); err != nil {
+			return len(p), err
+		}
+	}
+	return len(p), nil
+}
+
+func (w *filteredLogWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.pending) == 0 {
+		return nil
+	}
+	rem := w.pending
+	w.pending = nil
+	if isIgnoredLogLine(string(rem)) {
+		return nil
+	}
+	_, err := w.dst.Write(rem)
+	return err
 }
 
 // initLogCapture 同时接管 stdout / stderr 与内存环形缓冲。
@@ -220,20 +314,22 @@ func initLogCapture() {
 		// 已被重定向到文件：仅由轮转写入器与内存缓冲接管，避免同一份日志向同一文件写入两次
 		outWriter = fw
 	}
-	combined := io.MultiWriter(filteredLogWriter{dst: outWriter}, globalLogBuffer)
+	fwFiltered := newFilteredLogWriter(outWriter)
+	combined := io.MultiWriter(fwFiltered, globalLogBuffer)
 	log.SetOutput(combined)
 
-	// 拦截内嵌 sing-box 直接写往 os.Stderr 的高频 EOF 断连噪音，避免刷爆 systemd-journald 内存
+	// 按行拦截内嵌 sing-box 直接写往 os.Stderr 的高频良性噪音，避免刷爆日志与 systemd-journald 内存
 	if pr, pw, err := os.Pipe(); err == nil {
 		os.Stderr = pw
 		go func() {
-			buf := make([]byte, 4096)
+			reader := bufio.NewReaderSize(pr, 8192)
 			for {
-				n, rerr := pr.Read(buf)
-				if n > 0 {
-					_, _ = combined.Write(buf[:n])
+				line, rerr := reader.ReadBytes('\n')
+				if len(line) > 0 {
+					_, _ = combined.Write(line)
 				}
 				if rerr != nil {
+					_ = fwFiltered.Flush()
 					return
 				}
 			}
