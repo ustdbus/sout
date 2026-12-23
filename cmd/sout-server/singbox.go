@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -870,6 +871,7 @@ func (sb *SingBox) Inbounds(live map[string]bool) ([]Inbound, error) {
 		}
 
 		// 主节点 (母节点)
+		isCdnTLS := isSingBoxCdnTLSInboundMap(ibMap)
 		result = append(result, Inbound{
 			ID:       baseID,
 			Port:     port,
@@ -878,6 +880,7 @@ func (sb *SingBox) Inbounds(live map[string]bool) ([]Inbound, error) {
 			Enable:   true,
 			Tag:      tag,
 			IsBase:   true,
+			IsCdnTLS: isCdnTLS,
 		})
 
 		// 扫描派生的分流用户 (Client 分支)
@@ -2304,7 +2307,7 @@ func (sb *SingBox) DeleteInbounds(ids []int, tunnels []*Tunnel) error {
 		}
 	}
 
-	// 处理母入站整体删除
+	// 处理母入站整体删除（连带清理下属分支路由/绑定/状态并重映射后续存活入站索引）
 	baseDeleteSet := make(map[int]bool)
 	for _, id := range ids {
 		if id%1000 == 0 {
@@ -2312,40 +2315,196 @@ func (sb *SingBox) DeleteInbounds(ids []int, tunnels []*Tunnel) error {
 		}
 	}
 	if len(baseDeleteSet) > 0 {
-		var remainingInbounds []any
-		var deletedTags []string
-		for idx, ib := range inboundsRaw {
-			bID := (idx + 1) * 1000
-			if baseDeleteSet[bID] {
-				if ibMap, ok := ib.(map[string]any); ok {
-					if t, _ := ibMap["tag"].(string); t != "" {
-						deletedTags = append(deletedTags, t)
-					}
-				}
-				sb.removeBranchBinding(bID, "", 0)
-				removeBranchBinding(sb.workDir, bID, "", 0)
-				continue
-			}
-			remainingInbounds = append(remainingInbounds, ib)
-		}
-		cfg["inbounds"] = remainingInbounds
-		if len(deletedTags) > 0 {
-			rawAddrs := sb.loadRawInboundAddrs()
-			addrsChanged := false
-			for _, dt := range deletedTags {
-				if _, exists := rawAddrs[dt]; exists {
-					delete(rawAddrs, dt)
-					addrsChanged = true
-				}
-			}
-			if addrsChanged {
-				sb.saveRawInboundAddrs(rawAddrs)
-			}
-		}
+		sb.deleteBaseInboundsLocked(cfg, baseDeleteSet)
 	}
 
 	sb.syncOutboundsInternal(cfg, tunnels)
 	return sb.saveConfig(cfg)
+}
+
+// deleteBaseInboundsLocked 删除一个或多个母入站，同时清理其分流分支路由/绑定/地址/开关状态，
+// 并对因数组前移而 baseID 发生变化的存活母入站完成无损重映射，避免孤儿规则或索引错位。
+func (sb *SingBox) deleteBaseInboundsLocked(cfg map[string]any, baseDeleteSet map[int]bool) int {
+	inboundsRaw, _ := cfg["inbounds"].([]any)
+	routeRaw, _ := cfg["route"].(map[string]any)
+
+	var remainingInbounds []any
+	var deletedTags []string
+	deletedPorts := make(map[string]int)
+	deletedUsers := make(map[string]bool)
+	remappedIDs := make(map[int]int)       // oldBaseID -> newBaseID
+	renamedUsers := make(map[string]string) // oldUserName -> newUserName
+	removedBranches := 0
+
+	for idx, ib := range inboundsRaw {
+		oldBaseID := (idx + 1) * 1000
+		if baseDeleteSet[oldBaseID] {
+			if ibMap, ok := ib.(map[string]any); ok {
+				tag, _ := ibMap["tag"].(string)
+				port := int(getFloat(ibMap["listen_port"]))
+				if tag != "" {
+					deletedTags = append(deletedTags, tag)
+					deletedPorts[tag] = port
+				}
+				if usersRaw, ok := ibMap["users"].([]any); ok {
+					for _, uRaw := range usersRaw {
+						if uMap, ok := uRaw.(map[string]any); ok {
+							if uName, _ := uMap["name"].(string); isSplitUser(uName) {
+								deletedUsers[uName] = true
+								removedBranches++
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		newBaseID := (len(remainingInbounds) + 1) * 1000
+		if newBaseID != oldBaseID {
+			remappedIDs[oldBaseID] = newBaseID
+			if ibMap, ok := ib.(map[string]any); ok {
+				oldPrefix := fmt.Sprintf("soutu%d", oldBaseID)
+				newPrefix := fmt.Sprintf("soutu%d", newBaseID)
+				if usersRaw, ok := ibMap["users"].([]any); ok {
+					for _, uRaw := range usersRaw {
+						if uMap, ok := uRaw.(map[string]any); ok {
+							if uName, _ := uMap["name"].(string); strings.HasPrefix(uName, oldPrefix) {
+								rest := strings.TrimPrefix(uName, oldPrefix)
+								if rest == "" || rest[0] < '0' || rest[0] > '9' {
+									newName := newPrefix + rest
+									uMap["name"] = newName
+									renamedUsers[uName] = newName
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		remainingInbounds = append(remainingInbounds, ib)
+	}
+
+	cfg["inbounds"] = remainingInbounds
+
+	// 同步清理被删母入站的分支路由，并重映射前移存活入站的分支路由（先删后改，杜绝冲突）
+	if routeRaw != nil && (len(deletedUsers) > 0 || len(renamedUsers) > 0) {
+		rulesRaw, _ := routeRaw["rules"].([]any)
+		var keptRules []any
+		for _, r := range rulesRaw {
+			rMap, ok := r.(map[string]any)
+			if !ok {
+				keptRules = append(keptRules, r)
+				continue
+			}
+			authUsers, hasAuth := rMap["auth_user"].([]any)
+			if !hasAuth {
+				keptRules = append(keptRules, r)
+				continue
+			}
+			var nextAuth []any
+			for _, au := range authUsers {
+				uStr, ok := au.(string)
+				if !ok || uStr == "" {
+					continue
+				}
+				if deletedUsers[uStr] {
+					continue
+				}
+				if newName, ok := renamedUsers[uStr]; ok {
+					uStr = newName
+				}
+				nextAuth = append(nextAuth, uStr)
+			}
+			if len(nextAuth) > 0 {
+				rMap["auth_user"] = nextAuth
+				keptRules = append(keptRules, rMap)
+			}
+		}
+		routeRaw["rules"] = keptRules
+	}
+
+	// 更新持久化分流绑定：移除被删母入站，重映射前移存活入站的 TemplateID
+	bindings := sb.loadBranchBindings()
+	if len(bindings) > 0 {
+		var updatedBindings []branchBinding
+		for _, b := range bindings {
+			if baseDeleteSet[b.TemplateID] {
+				continue
+			}
+			if newID, ok := remappedIDs[b.TemplateID]; ok {
+				b.TemplateID = newID
+			}
+			updatedBindings = append(updatedBindings, b)
+		}
+		sb.saveAllBranchBindings(updatedBindings)
+	}
+	for oldID := range baseDeleteSet {
+		removeBranchBinding(sb.workDir, oldID, "", 0)
+	}
+
+	// 清理 singbox_inbound_addrs.json 与 disabled_branches.json
+	if len(deletedTags) > 0 {
+		rawAddrs := sb.loadRawInboundAddrs()
+		addrsChanged := false
+		for _, dt := range deletedTags {
+			if _, exists := rawAddrs[dt]; exists {
+				delete(rawAddrs, dt)
+				addrsChanged = true
+			}
+			clearBranchTogglesByBaseTag(dt, deletedPorts[dt])
+		}
+		if addrsChanged {
+			sb.saveRawInboundAddrs(rawAddrs)
+		}
+	}
+
+	return removedBranches
+}
+
+// DeleteCdnTLSInbound 严格校验并删除单个 vless-cdn-tls 母节点及其关联分流分支与状态，然后热重载生效
+func (sb *SingBox) DeleteCdnTLSInbound(id int, tunnels []*Tunnel) (*DeleteCdnTLSNodeResult, int, error) {
+	if id <= 0 || id%1000 != 0 {
+		return nil, http.StatusBadRequest, fmt.Errorf("无效的节点 ID: %d", id)
+	}
+
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+
+	cfg, err := sb.loadConfig()
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+
+	inboundsRaw, _ := cfg["inbounds"].([]any)
+	idx := (id / 1000) - 1
+	if idx < 0 || idx >= len(inboundsRaw) {
+		return nil, http.StatusNotFound, fmt.Errorf("节点不存在 (ID: %d)", id)
+	}
+	ibMap, ok := inboundsRaw[idx].(map[string]any)
+	if !ok {
+		return nil, http.StatusNotFound, fmt.Errorf("节点配置无效 (ID: %d)", id)
+	}
+
+	tag, _ := ibMap["tag"].(string)
+	port := int(getFloat(ibMap["listen_port"]))
+	if !isSingBoxCdnTLSInboundMap(ibMap) {
+		return nil, http.StatusForbidden, fmt.Errorf("仅允许删除 vless-cdn-tls 类型的节点，禁止删除基础节点 (%s)", tag)
+	}
+
+	removedBranches := sb.deleteBaseInboundsLocked(cfg, map[int]bool{id: true})
+	sb.syncOutboundsInternal(cfg, tunnels)
+	if err := sb.saveConfig(cfg); err != nil {
+		return nil, http.StatusInternalServerError, fmt.Errorf("保存并重载 sing-box 配置失败: %w", err)
+	}
+	invalidateInbounds()
+
+	return &DeleteCdnTLSNodeResult{
+		ID:              id,
+		Tag:             tag,
+		Port:            port,
+		RemovedBranches: removedBranches,
+	}, http.StatusOK, nil
 }
 
 // DeleteBranchesByHost 删除绑定到指定主机的分流分支

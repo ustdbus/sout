@@ -58,11 +58,14 @@ type NodeBranch struct {
 
 // GroupedNode 是以 s-ui 原生节点为主体的卡片数据结构
 type GroupedNode struct {
-	BaseID   int          `json:"base_id"`
-	Name     string       `json:"name"`
-	Protocol string       `json:"protocol"`
-	Port     int          `json:"port"`
-	Branches []NodeBranch `json:"branches"`
+	BaseID    int          `json:"base_id"`
+	Name      string       `json:"name"`
+	Protocol  string       `json:"protocol"`
+	Port      int          `json:"port"`
+	IsCdnTLS  bool         `json:"is_cdn_tls"`
+	Deletable bool         `json:"deletable"`
+	Enabled   bool         `json:"enabled"`
+	Branches  []NodeBranch `json:"branches"`
 }
 
 // ExitsView 是主界面需要的全部数据。
@@ -338,11 +341,13 @@ func (m *Manager) ExitsOf() ExitsView {
 		baseTag := getBaseTag(ib.Tag)
 		if _, exists := baseNodeMap[baseTag]; !exists {
 			node := &GroupedNode{
-				BaseID:   ib.ID,
-				Name:     baseTag,
-				Protocol: strings.ToUpper(ib.Protocol),
-				Port:     ib.Port,
-				Branches: make([]NodeBranch, 0),
+				BaseID:    ib.ID,
+				Name:      baseTag,
+				Protocol:  strings.ToUpper(ib.Protocol),
+				Port:      ib.Port,
+				IsCdnTLS:  ib.IsCdnTLS,
+				Deletable: ib.IsCdnTLS,
+				Branches:  make([]NodeBranch, 0),
 			}
 			baseNodeMap[baseTag] = node
 			baseOrder = append(baseOrder, baseTag)
@@ -445,6 +450,14 @@ func (m *Manager) ExitsOf() ExitsView {
 
 	for _, name := range baseOrder {
 		if node, ok := baseNodeMap[name]; ok {
+			nodeEnabled := false
+			for _, br := range node.Branches {
+				if br.Enabled {
+					nodeEnabled = true
+					break
+				}
+			}
+			node.Enabled = nodeEnabled
 			view.Nodes = append(view.Nodes, *node)
 		}
 	}

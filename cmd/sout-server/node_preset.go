@@ -161,31 +161,215 @@ func createSelfSignedCert(domain string) (string, string, error) {
 
 // findFreePort 寻找一个可用端口
 func findFreePort(preferred int) int {
-	if preferred > 0 && preferred <= 65535 {
+	return findFreePortExcluding(preferred, nil)
+}
+
+// findFreePortExcluding 寻找一个未被系统监听且不在 used 集合中的可用端口
+func findFreePortExcluding(preferred int, used map[int]bool) int {
+	if preferred > 0 && preferred <= 65535 && !used[preferred] {
 		if l, err := net.Listen("tcp", fmt.Sprintf(":%d", preferred)); err == nil {
 			_ = l.Close()
 			return preferred
 		}
 	}
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		r, _ := crand.Int(crand.Reader, big.NewInt(40000))
-		return int(r.Int64()) + 20000
+	for i := 0; i < 64; i++ {
+		l, err := net.Listen("tcp", ":0")
+		if err != nil {
+			break
+		}
+		p := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		if p > 0 && !used[p] {
+			return p
+		}
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	for i := 0; i < 128; i++ {
+		r, _ := crand.Int(crand.Reader, big.NewInt(40000))
+		p := int(r.Int64()) + 20000
+		if !used[p] {
+			return p
+		}
+	}
+	r, _ := crand.Int(crand.Reader, big.NewInt(40000))
+	return int(r.Int64()) + 20000
 }
 
 // findFreeCdnPort 按 Cloudflare HTTPS 端口优先序探测首个空闲端口，兜底 findFreePort(2053)
 func findFreeCdnPort() int {
+	return findFreeCdnPortExcluding(nil)
+}
+
+// findFreeCdnPortExcluding 按 Cloudflare HTTPS 端口优先序探测首个未被占用且不在 used 中的端口
+func findFreeCdnPortExcluding(used map[int]bool) int {
 	candidates := []int{2053, 2087, 8443, 2096, 2083, 443}
 	for _, p := range candidates {
+		if used[p] {
+			continue
+		}
 		if l, err := net.Listen("tcp", fmt.Sprintf(":%d", p)); err == nil {
 			_ = l.Close()
 			return p
 		}
 	}
-	return findFreePort(2053)
+	return findFreePortExcluding(0, used)
+}
+
+// genUniqueCdnTLSTag 生成与现有入站不冲突的 vless-cdn-tls-<4位随机> tag
+func genUniqueCdnTLSTag(existingTags map[string]bool) string {
+	for i := 0; i < 32; i++ {
+		tag := fmt.Sprintf("vless-cdn-tls-%s", genRandSuffix())
+		if !existingTags[tag] {
+			return tag
+		}
+	}
+	return fmt.Sprintf("vless-cdn-tls-%s", genRandHex(4))
+}
+
+// isSingBoxCdnTLSInboundMap 统一严格判定 sing-box 入站是否为 vless-cdn-tls 节点
+func isSingBoxCdnTLSInboundMap(ibMap map[string]any) bool {
+	if ibMap == nil {
+		return false
+	}
+	tag, _ := ibMap["tag"].(string)
+	tagLower := strings.ToLower(strings.TrimSpace(tag))
+	typeStr, _ := ibMap["type"].(string)
+	typeLower := strings.ToLower(strings.TrimSpace(typeStr))
+
+	if typeLower == "cloudflared" || tagLower == "cf-tunnel-in" || strings.HasPrefix(tagLower, "cf-tunnel") {
+		return false
+	}
+	if typeLower != "vless" {
+		return false
+	}
+	if strings.Contains(tagLower, "reality") {
+		return false
+	}
+
+	isWS := false
+	if tr, ok := ibMap["transport"].(map[string]any); ok && tr != nil {
+		if tType, _ := tr["type"].(string); strings.EqualFold(tType, "ws") {
+			isWS = true
+		}
+	}
+	serverHasTLS := false
+	isReality := false
+	if tls, ok := ibMap["tls"].(map[string]any); ok && tls != nil {
+		if en, _ := tls["enabled"].(bool); en {
+			serverHasTLS = true
+		}
+		if realObj, ok := tls["reality"].(map[string]any); ok && realObj != nil {
+			if rEn, exists := realObj["enabled"].(bool); !exists || rEn {
+				isReality = true
+			}
+		}
+	}
+	if isReality {
+		return false
+	}
+	return strings.Contains(tagLower, "cdn") || (isWS && serverHasTLS)
+}
+
+// isSUICdnTLSInboundMap 统一严格判定 s-ui 入站是否为 vless-cdn-tls 节点
+func isSUICdnTLSInboundMap(item map[string]any, realityTIDMap map[any]bool) bool {
+	if item == nil {
+		return false
+	}
+	tag, _ := item["tag"].(string)
+	tagLower := strings.ToLower(strings.TrimSpace(tag))
+	typeStr, _ := item["type"].(string)
+	typeLower := strings.ToLower(strings.TrimSpace(typeStr))
+
+	if typeLower == "cloudflared" || tagLower == "cf-tunnel-in" || strings.HasPrefix(tagLower, "cf-tunnel") {
+		return false
+	}
+	if typeLower != "vless" {
+		return false
+	}
+	if strings.Contains(tagLower, "reality") {
+		return false
+	}
+
+	tlsID := item["tls_id"]
+	tlsIDInt := int(getFloat(tlsID))
+	hasTLSID := tlsIDInt > 0
+	isRealityTLS := false
+	if tlsID != nil && realityTIDMap != nil {
+		if realityTIDMap[tlsID] || realityTIDMap[tlsIDInt] || realityTIDMap[float64(tlsIDInt)] {
+			isRealityTLS = true
+		}
+	}
+	if isRealityTLS {
+		return false
+	}
+
+	isWS := false
+	if tr, ok := item["transport"].(map[string]any); ok && tr != nil {
+		if tType, _ := tr["type"].(string); strings.EqualFold(tType, "ws") {
+			isWS = true
+		}
+	}
+	return strings.Contains(tagLower, "cdn") || (isWS && hasTLSID)
+}
+
+// extractCdnDomainFromInboundMap 从入站配置中提取 CDN 域名（用于预设列表展示）
+func extractCdnDomainFromInboundMap(ibMap map[string]any) string {
+	if ibMap == nil {
+		return ""
+	}
+	if tls, ok := ibMap["tls"].(map[string]any); ok && tls != nil {
+		if sn, _ := tls["server_name"].(string); strings.TrimSpace(sn) != "" {
+			return strings.TrimSpace(sn)
+		}
+	}
+	if tr, ok := ibMap["transport"].(map[string]any); ok && tr != nil {
+		if hdrs, ok := tr["headers"].(map[string]any); ok && hdrs != nil {
+			if h, _ := hdrs["Host"].(string); strings.TrimSpace(h) != "" {
+				return strings.TrimSpace(h)
+			}
+			if h, _ := hdrs["host"].(string); strings.TrimSpace(h) != "" {
+				return strings.TrimSpace(h)
+			}
+		}
+	}
+	return ""
+}
+
+// collectUsedInboundPorts 收集当前系统中所有已配置入站占用的监听端口
+func collectUsedInboundPorts(workDir string) map[int]bool {
+	used := make(map[int]bool)
+	mode := getActivePanelMode(workDir)
+	if mode == "s-ui" {
+		if sui, err := DetectSUI(workDir); err == nil {
+			inbResp, _ := suiAPICall(sui.APIRoot(), sui.APIToken(), "GET", "inbounds", nil)
+			if inbResp != nil {
+				if obj, ok := inbResp["obj"].(map[string]any); ok {
+					if list, ok := obj["inbounds"].([]any); ok {
+						for _, r := range list {
+							if m, ok := r.(map[string]any); ok {
+								if p := int(getFloat(m["listen_port"])); p > 0 {
+									used[p] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	} else {
+		if sb, err := DetectSingBox(workDir); err == nil {
+			if cfg, err := sb.loadConfig(); err == nil {
+				inboundsRaw, _ := cfg["inbounds"].([]any)
+				for _, ibRaw := range inboundsRaw {
+					if ibMap, ok := ibRaw.(map[string]any); ok {
+						if p := int(getFloat(ibMap["listen_port"])); p > 0 {
+							used[p] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return used
 }
 
 // cleanPresetDomain 规范化域名：去首尾空格、协议前缀和尾斜杠/路径
@@ -296,12 +480,23 @@ func getActivePanelMode(workDir string) string {
 	return mode
 }
 
+// ExistingPresetItem 已存在的单个预设节点摘要
+type ExistingPresetItem struct {
+	ID     int    `json:"id,omitempty"`
+	Tag    string `json:"tag"`
+	Port   int    `json:"port"`
+	Domain string `json:"domain,omitempty"`
+}
+
 // ExistingPresetInfo 预设节点存在状态详情
 type ExistingPresetInfo struct {
-	Exists bool   `json:"exists"`
-	Tag    string `json:"tag,omitempty"`
-	Port   int    `json:"port,omitempty"`
-	Detail string `json:"detail,omitempty"`
+	Exists        bool                 `json:"exists"`
+	Count         int                  `json:"count"`
+	AllowMultiple bool                 `json:"allow_multiple,omitempty"`
+	Tag           string               `json:"tag,omitempty"`
+	Port          int                  `json:"port,omitempty"`
+	Detail        string               `json:"detail,omitempty"`
+	Nodes         []ExistingPresetItem `json:"nodes,omitempty"`
 }
 
 // detectExistingPresets 复合检测当前系统中是否已经存在对应类型的预设节点
@@ -310,7 +505,38 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 		"vless_argo":    {Exists: false},
 		"vless_reality": {Exists: false},
 		"tuic_hy2":      {Exists: false},
-		"vless_cdn_tls": {Exists: false},
+		"vless_cdn_tls": {Exists: false, AllowMultiple: true},
+	}
+
+	seenCdnTags := make(map[string]bool)
+	addCdnNode := func(id int, tag string, port int, domain string) {
+		tag = strings.TrimSpace(tag)
+		if tag == "" || seenCdnTags[tag] {
+			return
+		}
+		seenCdnTags[tag] = true
+		info := res["vless_cdn_tls"]
+		info.Exists = true
+		info.AllowMultiple = true
+		info.Nodes = append(info.Nodes, ExistingPresetItem{
+			ID:     id,
+			Tag:    tag,
+			Port:   port,
+			Domain: domain,
+		})
+		info.Count = len(info.Nodes)
+		if info.Count == 1 {
+			info.Tag = tag
+			info.Port = port
+			info.Detail = fmt.Sprintf("Tag: %s (端口: %d)", tag, port)
+		} else {
+			parts := make([]string, 0, len(info.Nodes))
+			for _, n := range info.Nodes {
+				parts = append(parts, fmt.Sprintf("%s:%d", n.Tag, n.Port))
+			}
+			info.Detail = fmt.Sprintf("共 %d 个节点 (%s)", info.Count, strings.Join(parts, ", "))
+		}
+		res["vless_cdn_tls"] = info
 	}
 
 	mode := getActivePanelMode(workDir)
@@ -341,6 +567,9 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 								name, _ := m["name"].(string)
 								if strings.Contains(strings.ToLower(name), "reality") {
 									realityTIDMap[m["id"]] = true
+									if tid := int(getFloat(m["id"])); tid > 0 {
+										realityTIDMap[tid] = true
+									}
 								}
 							}
 						}
@@ -354,9 +583,10 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 				typeStr, _ := item["type"].(string)
 				typeLower := strings.ToLower(typeStr)
 				port := int(getFloat(item["listen_port"]))
+				inbID := int(getFloat(item["id"]))
 				tlsID := item["tls_id"]
 				hasTLSID := int(getFloat(tlsID)) > 0
-				isRealityTLS := tlsID != nil && realityTIDMap[tlsID]
+				isRealityTLS := tlsID != nil && (realityTIDMap[tlsID] || realityTIDMap[int(getFloat(tlsID))])
 
 				if typeLower == "cloudflared" || tagLower == "cf-tunnel-in" || strings.HasPrefix(tagLower, "cf-tunnel") {
 					continue
@@ -368,16 +598,11 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						isWS = true
 					}
 				}
-				isCdnTLS := strings.Contains(tagLower, "cdn") || (typeLower == "vless" && isWS && hasTLSID && !isRealityTLS)
+				isCdnTLS := isSUICdnTLSInboundMap(item, realityTIDMap)
 
-				// 1. VLESS-CDN-TLS 判定 (Tag含 cdn 或 VLESS+WS+服务端TLS且非Reality)
-				if !res["vless_cdn_tls"].Exists && isCdnTLS {
-					res["vless_cdn_tls"] = ExistingPresetInfo{
-						Exists: true,
-						Tag:    tag,
-						Port:   port,
-						Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
-					}
+				// 1. VLESS-CDN-TLS 判定（支持统计多个节点）
+				if isCdnTLS {
+					addCdnNode(inbID, tag, port, extractCdnDomainFromInboundMap(item))
 				}
 
 				// 2. VLESS-Argo 判定 (Tag含 argo 或 VLESS+WS且无服务端TLS，绝不误判 vless-cdn-tls)
@@ -385,6 +610,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 					if strings.Contains(tagLower, "argo") || (typeLower == "vless" && isWS && !hasTLSID) {
 						res["vless_argo"] = ExistingPresetInfo{
 							Exists: true,
+							Count:  1,
 							Tag:    tag,
 							Port:   port,
 							Detail: fmt.Sprintf("Tag: %s (回源端口: %d)", tag, port),
@@ -397,6 +623,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 					if strings.Contains(tagLower, "reality") || (typeLower == "vless" && isRealityTLS) {
 						res["vless_reality"] = ExistingPresetInfo{
 							Exists: true,
+							Count:  1,
 							Tag:    tag,
 							Port:   port,
 							Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
@@ -410,6 +637,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
 						res["tuic_hy2"] = ExistingPresetInfo{
 							Exists: true,
+							Count:  1,
 							Tag:    tag,
 							Port:   port,
 							Detail: fmt.Sprintf("Tag: %s (协议: %s, 端口: %d)", tag, typeStr, port),
@@ -423,7 +651,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 		if sb, err := DetectSingBox(workDir); err == nil {
 			if cfg, err := sb.loadConfig(); err == nil {
 				inboundsRaw, _ := cfg["inbounds"].([]any)
-				for _, ibRaw := range inboundsRaw {
+				for idx, ibRaw := range inboundsRaw {
 					ibMap, ok := ibRaw.(map[string]any)
 					if !ok {
 						continue
@@ -433,6 +661,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 					typeStr, _ := ibMap["type"].(string)
 					typeLower := strings.ToLower(typeStr)
 					port := int(getFloat(ibMap["listen_port"]))
+					baseID := (idx + 1) * 1000
 
 					if typeLower == "cloudflared" || tagLower == "cf-tunnel-in" || strings.HasPrefix(tagLower, "cf-tunnel") {
 						continue
@@ -456,16 +685,11 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 							}
 						}
 					}
-					isCdnTLS := !isReality && (strings.Contains(tagLower, "cdn") || (typeLower == "vless" && isWS && serverHasTLS))
+					isCdnTLS := isSingBoxCdnTLSInboundMap(ibMap)
 
-					// 1. VLESS-CDN-TLS 判定 (Tag含 cdn 或 VLESS+WS+服务端TLS)
-					if !res["vless_cdn_tls"].Exists && isCdnTLS {
-						res["vless_cdn_tls"] = ExistingPresetInfo{
-							Exists: true,
-							Tag:    tag,
-							Port:   port,
-							Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
-						}
+					// 1. VLESS-CDN-TLS 判定（支持统计多个节点）
+					if isCdnTLS {
+						addCdnNode(baseID, tag, port, extractCdnDomainFromInboundMap(ibMap))
 					}
 
 					// 2. VLESS-Argo 判定 (Tag含 argo 或 VLESS+WS且无服务端TLS，绝不误判 vless-cdn-tls)
@@ -473,6 +697,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						if strings.Contains(tagLower, "argo") || (typeLower == "vless" && isWS && !serverHasTLS) {
 							res["vless_argo"] = ExistingPresetInfo{
 								Exists: true,
+								Count:  1,
 								Tag:    tag,
 								Port:   port,
 								Detail: fmt.Sprintf("Tag: %s (回源端口: %d)", tag, port),
@@ -485,6 +710,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						if strings.Contains(tagLower, "reality") || (typeLower == "vless" && isReality) {
 							res["vless_reality"] = ExistingPresetInfo{
 								Exists: true,
+								Count:  1,
 								Tag:    tag,
 								Port:   port,
 								Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
@@ -498,6 +724,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 							strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
 							res["tuic_hy2"] = ExistingPresetInfo{
 								Exists: true,
+								Count:  1,
 								Tag:    tag,
 								Port:   port,
 								Detail: fmt.Sprintf("Tag: %s (协议: %s, 端口: %d)", tag, typeStr, port),
@@ -513,23 +740,22 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 	if p, err := openPanel(); err == nil {
 		if inbs, err := p.Inbounds(nil); err == nil {
 			for _, ib := range inbs {
+				if !ib.IsBase {
+					continue
+				}
 				tagLower := strings.ToLower(ib.Tag)
 				protoLower := strings.ToLower(ib.Protocol)
 				remLower := strings.ToLower(ib.Remark)
 
-				isCdnFallback := strings.Contains(tagLower, "cdn") || strings.Contains(remLower, "cdn")
-				if !res["vless_cdn_tls"].Exists && isCdnFallback {
-					res["vless_cdn_tls"] = ExistingPresetInfo{
-						Exists: true,
-						Tag:    ib.Tag,
-						Port:   ib.Port,
-						Detail: fmt.Sprintf("Tag: %s (端口: %d)", ib.Tag, ib.Port),
-					}
+				isCdnFallback := ib.IsCdnTLS || (!strings.Contains(tagLower, "reality") && protoLower == "vless" && (strings.Contains(tagLower, "cdn") || strings.Contains(remLower, "cdn")))
+				if isCdnFallback {
+					addCdnNode(ib.ID, ib.Tag, ib.Port, "")
 				}
 				if !res["vless_argo"].Exists && !isCdnFallback {
 					if strings.Contains(tagLower, "argo") || strings.Contains(remLower, "argo") {
 						res["vless_argo"] = ExistingPresetInfo{
 							Exists: true,
+							Count:  1,
 							Tag:    ib.Tag,
 							Port:   ib.Port,
 							Detail: fmt.Sprintf("Tag: %s (端口: %d)", ib.Tag, ib.Port),
@@ -540,6 +766,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 					if strings.Contains(tagLower, "reality") || strings.Contains(remLower, "reality") {
 						res["vless_reality"] = ExistingPresetInfo{
 							Exists: true,
+							Count:  1,
 							Tag:    ib.Tag,
 							Port:   ib.Port,
 							Detail: fmt.Sprintf("Tag: %s (端口: %d)", ib.Tag, ib.Port),
@@ -552,6 +779,7 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						strings.Contains(remLower, "tuic") || strings.Contains(remLower, "hy2") || strings.Contains(remLower, "hysteria") {
 						res["tuic_hy2"] = ExistingPresetInfo{
 							Exists: true,
+							Count:  1,
 							Tag:    ib.Tag,
 							Port:   ib.Port,
 							Detail: fmt.Sprintf("Tag: %s (协议: %s, 端口: %d)", ib.Tag, ib.Protocol, ib.Port),
@@ -595,6 +823,7 @@ func apiNodePresetInfoHandler(w http.ResponseWriter, r *http.Request) {
 	pubIPv6 := hostPublicIPv6()
 	certs := scanLocalACMECerts()
 	existing := detectExistingPresets(workDir)
+	usedPorts := collectUsedInboundPorts(workDir)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
@@ -603,7 +832,7 @@ func apiNodePresetInfoHandler(w http.ResponseWriter, r *http.Request) {
 		"domain":           domain,
 		"node_port":        nodePort,
 		"ws_path":          wsPath,
-		"cdn_default_port": findFreeCdnPort(),
+		"cdn_default_port": findFreeCdnPortExcluding(usedPorts),
 		"public_ip":        pubIP,
 		"public_ipv6":      pubIPv6,
 		"acme_certs":       certs,
@@ -642,24 +871,25 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 		panelMode := getActivePanelMode(workDir)
 		gwStatus := GetGatewayStatus(workDir)
 
-		// 严格防重拦截：若检测到已存在此前创建过的同类型节点，严禁重复创建
-		existing := detectExistingPresets(workDir)
-		if info, ok := existing[req.Preset]; ok && info.Exists {
-			presetTitle := "该预设"
-			switch req.Preset {
-			case "vless_argo":
-				presetTitle = "VLESS-Argo"
-			case "vless_reality":
-				presetTitle = "VLESS-Reality"
-			case "tuic_hy2":
-				presetTitle = "TUIC / Hysteria2"
-			case "vless_cdn_tls":
-				presetTitle = "VLESS-CDN-TLS"
+		// 严格防重拦截：仅对基础预设（vless_argo / vless_reality / tuic_hy2）保留单节点防重；
+		// vless_cdn_tls 允许无限制创建多个节点。
+		if req.Preset != "vless_cdn_tls" {
+			existing := detectExistingPresets(workDir)
+			if info, ok := existing[req.Preset]; ok && info.Exists {
+				presetTitle := "该预设"
+				switch req.Preset {
+				case "vless_argo":
+					presetTitle = "VLESS-Argo"
+				case "vless_reality":
+					presetTitle = "VLESS-Reality"
+				case "tuic_hy2":
+					presetTitle = "TUIC / Hysteria2"
+				}
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("已存在 %s 节点 (%s)，如需重新创建请先删除现有节点。", presetTitle, info.Detail),
+				})
+				return
 			}
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": fmt.Sprintf("已存在 %s 节点 (%s)，如需重新创建请先删除现有节点。", presetTitle, info.Detail),
-			})
-			return
 		}
 
 		switch req.Preset {
@@ -794,12 +1024,18 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 				})
 				return
 			}
+			usedPorts := collectUsedInboundPorts(workDir)
 			cdnPort := req.Port
 			if cdnPort == 0 {
-				cdnPort = findFreeCdnPort()
+				cdnPort = findFreeCdnPortExcluding(usedPorts)
 			} else if cdnPort < 1 || cdnPort > 65535 {
 				writeJSON(w, http.StatusBadRequest, map[string]string{
 					"error": "监听端口必须在 1-65535 之间",
+				})
+				return
+			} else if usedPorts[cdnPort] {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("监听端口 %d 已被现有节点占用，请更换其他端口", cdnPort),
 				})
 				return
 			}
@@ -900,6 +1136,64 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 		default:
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知节点类型: " + req.Preset})
 		}
+	}
+}
+
+// apiNodeDeleteHandler 处理删除节点卡片请求（严格仅允许删除 vless-cdn-tls 类型节点）
+func apiNodeDeleteHandler(mgr *Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 POST 请求"})
+			return
+		}
+
+		var req struct {
+			ID int `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
+			if idStr := strings.TrimSpace(r.URL.Query().Get("id")); idStr != "" {
+				if parsed, pErr := strconv.Atoi(idStr); pErr == nil {
+					req.ID = parsed
+				}
+			}
+		}
+		if req.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少或无效的节点 id"})
+			return
+		}
+
+		p, err := openPanel()
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+
+		var tunnels []*Tunnel
+		if mgr != nil {
+			tunnels = mgr.Tunnels()
+		}
+
+		res, statusCode, err := p.DeleteCdnTLSInbound(req.ID, tunnels)
+		if err != nil {
+			if statusCode <= 0 {
+				statusCode = http.StatusInternalServerError
+			}
+			writeJSON(w, statusCode, map[string]string{"error": err.Error()})
+			return
+		}
+
+		invalidateInbounds()
+		msg := fmt.Sprintf("已删除 vless-cdn-tls 节点 (%s)", res.Tag)
+		if res.RemovedBranches > 0 {
+			msg = fmt.Sprintf("已删除 vless-cdn-tls 节点 (%s) 及其 %d 个关联分流分支", res.Tag, res.RemovedBranches)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"id":               res.ID,
+			"tag":              res.Tag,
+			"removed_branches": res.RemovedBranches,
+			"message":          msg,
+		})
 	}
 }
 
@@ -1207,14 +1501,41 @@ func createSUICdnTLSNode(workDir, domain string, port int, wsPath, certFile, key
 	if err != nil {
 		return err
 	}
+	_, err = createSUICdnTLSNodeWithClient(sui, domain, port, wsPath, certFile, keyFile)
+	return err
+}
+
+func createSUICdnTLSNodeWithClient(sui *SUI, domain string, port int, wsPath, certFile, keyFile string) (string, error) {
+	if sui == nil {
+		return "", fmt.Errorf("s-ui 客户端未初始化")
+	}
+
+	// 检查端口冲突并收集现有 tag，确保多节点端口与 tag 均不冲突
+	existingTags := make(map[string]bool)
+	if inbResp, _ := suiAPICall(sui.APIRoot(), sui.APIToken(), "GET", "inbounds", nil); inbResp != nil {
+		if obj, ok := inbResp["obj"].(map[string]any); ok {
+			if list, ok := obj["inbounds"].([]any); ok {
+				for _, r := range list {
+					if m, ok := r.(map[string]any); ok {
+						if t, _ := m["tag"].(string); t != "" {
+							existingTags[t] = true
+						}
+						if p := int(getFloat(m["listen_port"])); p > 0 && p == port {
+							return "", fmt.Errorf("监听端口 %d 已被现有节点占用，请更换其他端口", port)
+						}
+					}
+				}
+			}
+		}
+	}
 
 	tlsID, err := ensureSUICdnTLSTemplate(sui, domain, certFile, keyFile)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	cleanWS := normalizeCdnWSPath(wsPath)
-	cdnTag := fmt.Sprintf("vless-cdn-tls-%s", genRandSuffix())
+	cdnTag := genUniqueCdnTLSTag(existingTags)
 
 	cdnPayload := map[string]any{
 		"id":          0,
@@ -1256,15 +1577,15 @@ func createSUICdnTLSNode(workDir, domain string, port int, wsPath, certFile, key
 		"data":   {string(payBytes)},
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	bindSUIDefaultClient(sui)
-	return nil
+	return cdnTag, nil
 }
 
 func bindSUIDefaultClient(sui *SUI) {
-	// 关联新入站至管理员 Client
+	// 关联新入站至管理员主 Client（严禁误选分流 Client）
 	inbRespLatest, _ := suiAPICall(sui.APIRoot(), sui.APIToken(), "GET", "inbounds", nil)
 	var allInbIDs []any
 	if inbRespLatest != nil {
@@ -1272,6 +1593,11 @@ func bindSUIDefaultClient(sui *SUI) {
 			if list, ok := obj["inbounds"].([]any); ok {
 				for _, r := range list {
 					if m, ok := r.(map[string]any); ok {
+						typ, _ := m["type"].(string)
+						tag, _ := m["tag"].(string)
+						if strings.EqualFold(typ, "cloudflared") || tag == "cf-tunnel-in" || strings.HasPrefix(tag, "cf-tunnel") {
+							continue
+						}
 						if idVal, ok := m["id"]; ok && idVal != nil {
 							allInbIDs = append(allInbIDs, idVal)
 						}
@@ -1296,8 +1622,12 @@ func bindSUIDefaultClient(sui *SUI) {
 	}
 
 	var targetClient map[string]any
-	if len(clients) > 0 {
-		targetClient = clients[0]
+	for _, c := range clients {
+		name, _ := c["name"].(string)
+		if !isSplitUser(name) {
+			targetClient = c
+			break
+		}
 	}
 
 	userName := "admin"
@@ -1582,33 +1912,39 @@ func createSingBoxCdnTLSNode(workDir, domain string, port int, wsPath, certFile,
 	}
 
 	cleanWS := normalizeCdnWSPath(wsPath)
-	cdnTag := fmt.Sprintf("vless-cdn-tls-%s", genRandSuffix())
 
-	// 优先复用现有入站的默认/admin 用户 UUID，无则新建
+	// 检查端口冲突、收集已有 tag，并优先复用现有入站的默认/admin 用户 UUID
 	cUUID := ""
+	existingTags := make(map[string]bool)
 	inbounds, _ := cfg["inbounds"].([]any)
 	for _, raw := range inbounds {
 		if ibMap, ok := raw.(map[string]any); ok {
-			if users, ok := ibMap["users"].([]any); ok {
-				for _, uRaw := range users {
-					if uMap, ok := uRaw.(map[string]any); ok {
-						uName, _ := uMap["name"].(string)
-						uid, _ := uMap["uuid"].(string)
-						if (uName == "admin" || uName == "default") && uid != "" {
-							cUUID = uid
-							break
+			if t, _ := ibMap["tag"].(string); t != "" {
+				existingTags[t] = true
+			}
+			if p := int(getFloat(ibMap["listen_port"])); p > 0 && p == port {
+				return fmt.Errorf("监听端口 %d 已被现有节点占用，请更换其他端口", port)
+			}
+			if cUUID == "" {
+				if users, ok := ibMap["users"].([]any); ok {
+					for _, uRaw := range users {
+						if uMap, ok := uRaw.(map[string]any); ok {
+							uName, _ := uMap["name"].(string)
+							uid, _ := uMap["uuid"].(string)
+							if (uName == "admin" || uName == "default") && uid != "" {
+								cUUID = uid
+								break
+							}
 						}
 					}
 				}
 			}
 		}
-		if cUUID != "" {
-			break
-		}
 	}
 	if cUUID == "" {
 		cUUID = genUUID()
 	}
+	cdnTag := genUniqueCdnTLSTag(existingTags)
 
 	newIb := map[string]any{
 		"type":        "vless",

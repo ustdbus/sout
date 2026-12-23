@@ -1441,7 +1441,7 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
           <div style="color:var(--dim);margin-bottom:10px">
             VLESS + WebSocket + TLS 套 CDN 节点（适配 Cloudflare 等 CDN 代理回源，不随安装预设）。
           </div>
-          <div id="presetCdnTlsExistAlert" style="display:none;background:rgba(210,153,34,0.15);border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:8px 12px;margin-bottom:10px;font-size:12px;line-height:1.5"></div>
+          <div id="presetCdnTlsExistAlert" style="display:none;background:var(--accent-softer);border:1px solid var(--accent-line);color:var(--text);border-radius:6px;padding:8px 12px;margin-bottom:10px;font-size:12px;line-height:1.5"></div>
           <div style="display:flex;flex-direction:column;gap:10px">
             <div>
               <label style="display:block;font-weight:600;margin-bottom:4px">CDN 域名 (Host / SNI) <span style="color:var(--bad)">*</span>:</label>
@@ -1911,11 +1911,25 @@ function renderExits(){
   }).join('') + '</div>';
 }
 
+// ---- 判断节点是否处于已开启状态（基础直连或任意出口分流分支开启）----
+function isNodeEnabled(n){
+  if(!n) return false;
+  const branches = n.branches || [];
+  if(branches.length > 0){
+    return branches.some(b => b.enabled !== false);
+  }
+  return !!n.enabled;
+}
+
 // ---- 渲染节点列表 ----
 function renderNodes(){
   const box = $('#nodesContainer');
   const rawNodes = viewData.nodes || [];
-  const nodes = rawNodes.filter(n => (n.protocol || '').toUpperCase() !== 'CLOUDFLARED' && n.name !== 'cf-tunnel-in' && !n.name.startsWith('cf-tunnel'));
+  const nodes = rawNodes
+    .filter(n => (n.protocol || '').toUpperCase() !== 'CLOUDFLARED' && n.name !== 'cf-tunnel-in' && !n.name.startsWith('cf-tunnel'))
+    .map((n, idx) => ({ n, idx, enabled: isNodeEnabled(n) }))
+    .sort((a, b) => (b.enabled ? 1 : 0) - (a.enabled ? 1 : 0) || a.idx - b.idx)
+    .map(item => item.n);
   if(!nodes.length){
     const bName = (viewData && viewData.backend === 'sing-box') ? 'sing-box 内核' : 's-ui 面板';
     box.innerHTML = '<div class="empty">' + bName + '中暂无入站节点，请先创建基础入站后刷新</div>';
@@ -1924,6 +1938,8 @@ function renderNodes(){
 
   box.innerHTML = nodes.map(n => {
     const branches = n.branches || [];
+    const canDelete = !!(n.deletable || n.is_cdn_tls);
+    const extraBranchCount = branches.filter(b => !b.is_base).length;
     return '<div class="node-card">'
       + '<div class="node-header">'
       +   '<div class="node-title">'
@@ -1931,13 +1947,18 @@ function renderNodes(){
       +     '<h3>' + esc(n.name) + '</h3>'
       +     '<span class="base-port">默认端口 :' + n.port + '</span>'
       +   '</div>'
-      +   '<div style="display:flex;gap:8px;align-items:center">'
+      +   '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end">'
       +     '<button class="primary" data-add-node="' + n.base_id + '" data-node-name="' + esc(n.name) + '" style="box-shadow:0 2px 6px var(--accent-glow)">'
       +       ICON.plus + ' 添加出口分流'
       +     '</button>'
       +     '<button data-edit-node="' + n.base_id + '" data-node-name="' + esc(n.name) + '" title="修改节点配置">'
       +       ICON.edit + ' 修改节点'
       +     '</button>'
+      +     (canDelete
+              ? '<button class="tn-danger-btn" data-delete-cdn-node="' + n.base_id + '" data-node-name="' + esc(n.name) + '" data-branch-count="' + extraBranchCount + '" title="删除此 vless-cdn-tls 节点">'
+                + ICON.trash + ' 删除节点'
+                + '</button>'
+              : '')
       +   '</div>'
       + '</div>'
       + '<div class="branch-table">'
@@ -2370,6 +2391,17 @@ document.addEventListener('change', async e => {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ tag, port, enabled })
       });
+      (viewData.nodes || []).forEach(n => {
+        let anyEnabled = false;
+        (n.branches || []).forEach(b => {
+          if(b.tag === tag && b.port === port){
+            b.enabled = enabled;
+          }
+          if(b.enabled !== false) anyEnabled = true;
+        });
+        n.enabled = anyEnabled;
+      });
+      renderNodes();
       toast(enabled ? '已启用该节点链接' : '已停用该节点链接');
       poll();
     } catch(err) {
@@ -2392,6 +2424,31 @@ document.addEventListener('click', async e => {
       toast('已删除');
       poll();
     }catch(err){ toast(err.message, true); }
+  }
+
+  // 删除 vless-cdn-tls 节点卡片
+  const delCdnNode = e.target.closest('[data-delete-cdn-node]');
+  if(delCdnNode){
+    const id = Number(delCdnNode.dataset.deleteCdnNode);
+    const name = delCdnNode.dataset.nodeName || ('#' + id);
+    const branchCount = parseInt(delCdnNode.dataset.branchCount || '0', 10) || 0;
+    const confirmMsg = branchCount > 0
+      ? '确定删除 vless-cdn-tls 节点「' + name + '」？\n该节点下的 ' + branchCount + ' 个出口分流分支及相关路由也将一并删除且无法恢复。'
+      : '确定删除 vless-cdn-tls 节点「' + name + '」？删除后无法恢复。';
+    if(!confirm(confirmMsg)) return;
+    delCdnNode.disabled = true;
+    try{
+      const res = await api('/api/node/delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ id })
+      });
+      toast((res && res.message) || ('已删除节点「' + name + '」'));
+      await poll();
+    }catch(err){
+      toast('删除失败: ' + err.message, true);
+      delCdnNode.disabled = false;
+    }
   }
 
   // 切换全局前置链式出站
@@ -3959,25 +4016,30 @@ async function openAddNodePresetModal() {
       tBtn.style.cursor = 'pointer';
     }
 
-    // 4. vless-cdn-tls 判定
+    // 4. vless-cdn-tls 判定（支持无限添加多个，不再禁用创建按钮）
     const cInfo = curExistingNodes.vless_cdn_tls || {};
-    const cEx = !!cInfo.exists;
+    const cNodes = Array.isArray(cInfo.nodes) ? cInfo.nodes : [];
+    const cCount = (typeof cInfo.count === 'number' && cInfo.count >= 0)
+      ? cInfo.count
+      : (cNodes.length > 0 ? cNodes.length : (cInfo.exists ? 1 : 0));
     const cBtn = $('#createPresetCdnTlsBtn');
     const cAlert = $('#presetCdnTlsExistAlert');
     const cTitle = $('#tabTitleVlessCdnTls');
     if (cTitle) {
-      cTitle.innerHTML = '<span>vless-cdn-tls</span>' + (cEx ? ' <span style="font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(210,153,34,0.2);color:var(--warn);font-weight:normal;white-space:nowrap">已存在</span>' : '');
+      cTitle.innerHTML = '<span>vless-cdn-tls</span>' + (cCount > 0
+        ? ' <span style="font-size:10px;padding:1px 5px;border-radius:4px;background:var(--accent-soft);color:var(--accent);font-weight:normal;white-space:nowrap">已有 ' + cCount + ' 个</span>'
+        : '');
     }
-    if (cEx) {
-      const cDetail = cInfo.detail || [cInfo.tag || '', cInfo.port ? ('端口 ' + cInfo.port) : ''].filter(Boolean).join(' · ');
+    if (cCount > 0) {
+      const cDetail = cInfo.detail
+        || cNodes.map(x => [x.tag || '', x.port ? (':' + x.port) : ''].filter(Boolean).join('')).filter(Boolean).join('、')
+        || [cInfo.tag || '', cInfo.port ? ('端口 ' + cInfo.port) : ''].filter(Boolean).join(' · ');
       cAlert.style.display = 'block';
-      cAlert.innerHTML = '⚠️ 已存在 vless-cdn-tls 节点' + (cDetail ? (' (' + esc(cDetail) + ')') : '') + '。如需重新创建，请先删除现有节点。';
-      cBtn.disabled = true;
-      cBtn.textContent = '已存在该节点';
-      cBtn.style.opacity = '0.6';
-      cBtn.style.cursor = 'not-allowed';
+      cAlert.innerHTML = 'ℹ️ 当前已有 <b>' + cCount + '</b> 个 vless-cdn-tls 节点' + (cDetail ? ('（' + esc(cDetail) + '）') : '') + '，支持继续添加新节点（将自动分配独立端口与标识）。';
     } else {
       cAlert.style.display = 'none';
+    }
+    if (cBtn) {
       cBtn.disabled = false;
       cBtn.textContent = '创建节点';
       cBtn.style.opacity = '1';
@@ -4189,12 +4251,8 @@ function initAddNodePresetEvents() {
     }
   };
 
-  // 4. 生成 vless-cdn-tls
+  // 4. 生成 vless-cdn-tls（支持无限创建多个）
   $('#createPresetCdnTlsBtn').onclick = async () => {
-    if (curExistingNodes.vless_cdn_tls && curExistingNodes.vless_cdn_tls.exists) {
-      toast('已存在 vless-cdn-tls 节点，如需重新创建请先删除旧节点。', true);
-      return;
-    }
 
     const domain = $('#presetCdnTlsDomain').value.trim();
     if (!domain || /\s/.test(domain)) {

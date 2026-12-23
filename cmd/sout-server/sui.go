@@ -607,6 +607,8 @@ func (s *SUI) Inbounds(live map[string]bool) ([]Inbound, error) {
 		Tag        string          `json:"tag"`
 		Listen     string          `json:"listen"`
 		ListenPort int             `json:"listen_port"`
+		TLSID      any             `json:"tls_id"`
+		Transport  map[string]any  `json:"transport"`
 		OutJson    json.RawMessage `json:"out_json"`
 	}
 	var inboundsList []inbItem
@@ -618,6 +620,8 @@ func (s *SUI) Inbounds(live map[string]bool) ([]Inbound, error) {
 	} else {
 		_ = json.Unmarshal(obj, &inboundsList)
 	}
+
+	realityTIDMap := s.getRealityTLSIDMap()
 
 	clientRowsJSON, _ := s.sqliteJSONQuery("SELECT id, name, remark, enable, inbounds, links, config FROM clients;")
 	var allClients []suiDBClient
@@ -636,6 +640,15 @@ func (s *SUI) Inbounds(live map[string]bool) ([]Inbound, error) {
 		if isResidentialBranch(item.Tag) {
 			continue // 忽略旧版克隆入站
 		}
+
+		isCdnTLS := isSUICdnTLSInboundMap(map[string]any{
+			"id":          item.ID,
+			"type":        item.Type,
+			"tag":         item.Tag,
+			"listen_port": item.ListenPort,
+			"tls_id":      item.TLSID,
+			"transport":   item.Transport,
+		}, realityTIDMap)
 
 		var matchedClients []suiDBClient
 		for _, c := range allClients {
@@ -659,6 +672,7 @@ func (s *SUI) Inbounds(live map[string]bool) ([]Inbound, error) {
 				Tag:      item.Tag,
 				BoundTo:  "",
 				IsBase:   true,
+				IsCdnTLS: isCdnTLS,
 			})
 			continue
 		}
@@ -717,6 +731,7 @@ func (s *SUI) Inbounds(live map[string]bool) ([]Inbound, error) {
 				BoundTo:  boundHost,
 				BoundUp:  live[boundHost],
 				IsBase:   isBase,
+				IsCdnTLS: isBase && isCdnTLS,
 			})
 		}
 	}
@@ -2617,6 +2632,255 @@ func (s *SUI) DeleteInbounds(ids []int, tunnels []*Tunnel) error {
 	s.syncSUIDatabaseLinks(hostPublicIP())
 	invalidateInbounds()
 	return nil
+}
+
+// getRealityTLSIDMap 查询 s-ui 中的 Reality TLS 模板 ID 集合，用于准确区分 Reality 与 CDN-TLS
+func (s *SUI) getRealityTLSIDMap() map[any]bool {
+	res := make(map[any]bool)
+	if s == nil || s.client == nil || s.Port <= 0 {
+		return res
+	}
+	tlsObj, err := s.callAPI(http.MethodGet, "tls", nil)
+	if err != nil || len(tlsObj) == 0 {
+		return res
+	}
+	var wrap struct {
+		TLS []map[string]any `json:"tls"`
+	}
+	if err := json.Unmarshal(tlsObj, &wrap); err != nil {
+		return res
+	}
+	for _, m := range wrap.TLS {
+		isReality := false
+		if name, _ := m["name"].(string); strings.Contains(strings.ToLower(name), "reality") {
+			isReality = true
+		}
+		if srv, ok := m["server"].(map[string]any); ok && srv != nil {
+			if rMap, ok := srv["reality"].(map[string]any); ok && rMap != nil {
+				if rEn, exists := rMap["enabled"].(bool); !exists || rEn {
+					isReality = true
+				}
+			}
+		}
+		if isReality && m["id"] != nil {
+			res[m["id"]] = true
+			if tid := int(getFloat(m["id"])); tid > 0 {
+				res[tid] = true
+			}
+		}
+	}
+	return res
+}
+
+// removeUserRoutes 批量从 s-ui sing-box 路由规则中移除指定分流用户的路由，不触碰共享隧道池与其他节点
+func (s *SUI) removeUserRoutes(userNames map[string]bool) error {
+	if len(userNames) == 0 {
+		return nil
+	}
+	configObj, err := s.callAPI(http.MethodGet, "config", nil)
+	if err != nil {
+		return err
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(configObj, &cfg); err != nil {
+		return err
+	}
+	rawConfig, _ := cfg["config"].(map[string]any)
+	if rawConfig == nil {
+		rawConfig = cfg
+	}
+	route, _ := rawConfig["route"].(map[string]any)
+	if route == nil {
+		return nil
+	}
+	rules, _ := route["rules"].([]any)
+	newRules := make([]any, 0, len(rules))
+	changed := false
+
+	for _, r := range rules {
+		ruleMap, ok := r.(map[string]any)
+		if !ok {
+			newRules = append(newRules, r)
+			continue
+		}
+		users := toSUITagSlice(ruleMap["auth_user"])
+		usedLegacyKey := false
+		if len(users) == 0 {
+			users = toSUITagSlice(ruleMap["user"])
+			usedLegacyKey = len(users) > 0
+		}
+		if len(users) == 0 {
+			newRules = append(newRules, r)
+			continue
+		}
+		var kept []string
+		removedAny := false
+		for _, u := range users {
+			if userNames[u] {
+				removedAny = true
+			} else {
+				kept = append(kept, u)
+			}
+		}
+		if !removedAny {
+			newRules = append(newRules, r)
+			continue
+		}
+		changed = true
+		if len(kept) == 0 {
+			continue
+		}
+		if usedLegacyKey {
+			delete(ruleMap, "user")
+		}
+		ruleMap["auth_user"] = kept
+		newRules = append(newRules, ruleMap)
+	}
+
+	if !changed {
+		return nil
+	}
+	route["rules"] = ensureSUIRouteRules(newRules, s.collectEndpointTags(rawConfig), s.collectInboundTags(rawConfig))
+	rawConfig["route"] = route
+	configBytes, _ := json.Marshal(rawConfig)
+	form := url.Values{
+		"object": {"config"},
+		"action": {"edit"},
+		"data":   {string(configBytes)},
+	}
+	_, err = s.callAPI(http.MethodPost, "save", form)
+	return err
+}
+
+// DeleteCdnTLSInbound 严格校验并删除 s-ui 中的单个 vless-cdn-tls 母入站及其关联分流客户端、路由规则与状态，然后重载生效
+func (s *SUI) DeleteCdnTLSInbound(id int, tunnels []*Tunnel) (*DeleteCdnTLSNodeResult, int, error) {
+	if id <= 0 {
+		return nil, http.StatusBadRequest, fmt.Errorf("无效的节点 ID: %d", id)
+	}
+
+	inbs, err := s.apiInbounds(id)
+	if err != nil {
+		return nil, http.StatusBadGateway, fmt.Errorf("查询 s-ui 入站失败: %w", err)
+	}
+	var targetInb map[string]any
+	for _, item := range inbs {
+		if int(getFloat(item["id"])) == id {
+			targetInb = item
+			break
+		}
+	}
+	if targetInb == nil {
+		return nil, http.StatusNotFound, fmt.Errorf("节点不存在 (ID: %d)", id)
+	}
+
+	tag, _ := targetInb["tag"].(string)
+	port := int(getFloat(targetInb["listen_port"]))
+	realityTIDMap := s.getRealityTLSIDMap()
+	if !isSUICdnTLSInboundMap(targetInb, realityTIDMap) {
+		return nil, http.StatusForbidden, fmt.Errorf("仅允许删除 vless-cdn-tls 类型的节点，禁止删除基础节点 (%s)", tag)
+	}
+
+	removedSplitUsers := make(map[string]bool)
+	removedBranches := 0
+
+	// 1. 清理关联客户端：删除该入站专属的分流客户端，解绑主客户端中的该入站引用（严禁删除主客户端）
+	clients, err := s.apiClients(0)
+	if err == nil {
+		for _, c := range clients {
+			cid := int(getFloat(c["id"]))
+			cName, _ := c["name"].(string)
+			rawInbs, _ := c["inbounds"].([]any)
+
+			hasTarget := false
+			var remainingIDs []int
+			for _, v := range rawInbs {
+				inbID := int(getFloat(v))
+				if inbID == id {
+					hasTarget = true
+				} else if inbID > 0 {
+					remainingIDs = append(remainingIDs, inbID)
+				}
+			}
+
+			if isSplitUser(cName) {
+				if hasTarget || parseTemplateIDFromClientName(cName) == id {
+					removedSplitUsers[cName] = true
+					if len(remainingIDs) == 0 {
+						if cid > 0 {
+							_ = s.apiDeleteClient(cid)
+						}
+						removedBranches++
+					} else {
+						targetCli := c
+						if cid > 0 {
+							if full, ferr := s.apiClients(cid); ferr == nil && len(full) > 0 {
+								targetCli = full[0]
+							}
+						}
+						targetCli["inbounds"] = remainingIDs
+						_ = s.apiSaveClient("edit", targetCli)
+						removedBranches++
+					}
+				}
+				continue
+			}
+
+			// 主客户端/普通客户端：仅从其 inbounds 列表移除被删入站 ID，并清理对应残留链接
+			if hasTarget {
+				targetCli := c
+				if cid > 0 {
+					if full, ferr := s.apiClients(cid); ferr == nil && len(full) > 0 {
+						targetCli = full[0]
+					}
+				}
+				if remainingIDs == nil {
+					remainingIDs = []int{}
+				}
+				targetCli["inbounds"] = remainingIDs
+				if links, ok := targetCli["links"].([]any); ok && tag != "" {
+					baseTag := getBaseTag(tag)
+					var keptLinks []any
+					for _, item := range links {
+						if m, ok := item.(map[string]any); ok {
+							rem, _ := m["remark"].(string)
+							if rem == tag || rem == baseTag || getBaseTag(rem) == baseTag {
+								continue
+							}
+						}
+						keptLinks = append(keptLinks, item)
+					}
+					targetCli["links"] = keptLinks
+				}
+				_ = s.apiSaveClient("edit", targetCli)
+			}
+		}
+	}
+
+	// 2. 清理关联分流用户的路由规则（不触碰共享隧道池出站与其他节点路由）
+	if err := s.removeUserRoutes(removedSplitUsers); err != nil {
+		return nil, http.StatusInternalServerError, fmt.Errorf("清理分流路由规则失败: %w", err)
+	}
+
+	// 3. 删除 s-ui 入站本体
+	if err := s.apiDeleteInbound(id); err != nil {
+		return nil, http.StatusInternalServerError, fmt.Errorf("删除 s-ui 入站失败: %w", err)
+	}
+
+	// 4. 清理持久化分流绑定与节点/分支开关状态
+	removeBranchBinding(s.workDir, id, "", 0)
+	clearBranchTogglesByBaseTag(tag, port)
+
+	// 5. 触发 sing-box 重载生效并刷新订阅链接与缓存
+	s.restartSingBox()
+	s.syncSUIDatabaseLinks(hostPublicIP())
+	invalidateInbounds()
+
+	return &DeleteCdnTLSNodeResult{
+		ID:              id,
+		Tag:             tag,
+		Port:            port,
+		RemovedBranches: removedBranches,
+	}, http.StatusOK, nil
 }
 
 func (s *SUI) inboundClients(inboundID int) []string {

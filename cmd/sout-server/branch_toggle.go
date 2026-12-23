@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -65,4 +66,43 @@ func setBranchEnabled(tag string, port int, enabled bool) error {
 		return err
 	}
 	return os.Rename(tmp, branchTogglePath)
+}
+
+// clearBranchTogglesByBaseTag 清理指定母节点及其关联分流分支的禁用状态记录
+func clearBranchTogglesByBaseTag(baseTag string, port int) {
+	baseTag = strings.TrimSpace(baseTag)
+	if baseTag == "" {
+		return
+	}
+	branchToggleMu.Lock()
+	defer branchToggleMu.Unlock()
+
+	changed := false
+	exactKey := branchKey(baseTag, port)
+	branchPrefix := baseTag + " ("
+	for k := range disabledBranches {
+		tagPart := k
+		if idx := strings.LastIndex(k, ":"); idx != -1 {
+			tagPart = k[:idx]
+		}
+		if k == exactKey || tagPart == baseTag || strings.HasPrefix(tagPart, branchPrefix) || getBaseTag(tagPart) == baseTag {
+			delete(disabledBranches, k)
+			changed = true
+		}
+	}
+	if !changed || branchTogglePath == "" {
+		return
+	}
+	var list []string
+	for key := range disabledBranches {
+		list = append(list, key)
+	}
+	blob, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := branchTogglePath + ".tmp"
+	if err := os.WriteFile(tmp, blob, 0600); err == nil {
+		_ = os.Rename(tmp, branchTogglePath)
+	}
 }

@@ -109,6 +109,7 @@ type Panel interface {
 
 	CloneToTunnels(templateID int, hosts []string, tunnels []*Tunnel) ([]int, error)
 	DeleteInbounds(ids []int, tunnels []*Tunnel) error
+	DeleteCdnTLSInbound(id int, tunnels []*Tunnel) (*DeleteCdnTLSNodeResult, int, error)
 	DeleteBranchesByHost(host string, tunnels []*Tunnel) error
 	DeleteBranchesBySlot(slot int, tunnels []*Tunnel) error
 
@@ -125,6 +126,13 @@ type Panel interface {
 	Close()
 }
 
+type DeleteCdnTLSNodeResult struct {
+	ID              int    `json:"id"`
+	Tag             string `json:"tag"`
+	Port            int    `json:"port"`
+	RemovedBranches int    `json:"removed_branches"`
+}
+
 type Inbound struct {
 	ID       int    `json:"id"`
 	ClientID int    `json:"client_id,omitempty"`
@@ -136,6 +144,7 @@ type Inbound struct {
 	BoundTo  string `json:"route_to,omitempty"`
 	BoundUp  bool   `json:"bound_up,omitempty"`
 	IsBase   bool   `json:"is_base,omitempty"`
+	IsCdnTLS bool   `json:"is_cdn_tls,omitempty"`
 }
 
 type InboundDetail struct {

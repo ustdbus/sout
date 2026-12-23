@@ -39,6 +39,9 @@ import (
 // generateTestSelfSignedCert 在测试临时目录生成有效的 ECC 自签证书和私钥
 func generateTestSelfSignedCert(t *testing.T, dir, domain string) (string, string) {
 	t.Helper()
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatalf("创建测试证书目录失败: %v", err)
+	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
 	if err != nil {
 		t.Fatalf("生成测试私钥失败: %v", err)
@@ -940,5 +943,767 @@ func TestSingBoxCdnTLS_CloneToTunnels_BranchLinks_And_Delete(t *testing.T) {
 	existingAfter := detectExistingPresets(tmpDir)
 	if existingAfter["vless_cdn_tls"].Exists {
 		t.Errorf("删除 vless-cdn-tls 母节点后，detectExistingPresets 应恢复 Exists=false，实际: %+v", existingAfter["vless_cdn_tls"])
+	}
+}
+
+func TestVlessCdnTLS_UnlimitedCreation_And_OtherPresetsRestricted(t *testing.T) {
+	tmpDir := t.TempDir()
+	origDir := basePathDir
+	basePathDir = tmpDir
+	defer func() {
+		basePathDir = origDir
+		configurePanel("")
+		invalidateInbounds()
+	}()
+
+	_ = os.WriteFile(filepath.Join(tmpDir, "panel_mode"), []byte("sing-box\n"), 0644)
+	configurePanel(tmpDir)
+	invalidateInbounds()
+
+	cert1, key1 := generateTestSelfSignedCert(t, filepath.Join(tmpDir, "c1"), "cdn1.example.test")
+	cert2, key2 := generateTestSelfSignedCert(t, filepath.Join(tmpDir, "c2"), "cdn2.example.test")
+	cert3, key3 := generateTestSelfSignedCert(t, filepath.Join(tmpDir, "c3"), "cdn3.example.test")
+	cert1New, key1New := generateTestSelfSignedCert(t, filepath.Join(tmpDir, "c1new"), "cdn1-new.example.test")
+
+	// 预置 argo / reality / tuic 三类基础节点，验证其防重限制保持不变
+	argoPort := findFreePort(0)
+	realityPort := findFreePortExcluding(0, map[int]bool{argoPort: true})
+	tuicPort := findFreePortExcluding(0, map[int]bool{argoPort: true, realityPort: true})
+	initCfg := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-argo-init",
+				"listen":      "127.0.0.1",
+				"listen_port": argoPort,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555"}},
+				"transport":   map[string]any{"type": "ws", "path": "/wsargo", "headers": map[string]any{"Host": "argo.example.test"}},
+			},
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-reality-init",
+				"listen":      "::",
+				"listen_port": realityPort,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision"}},
+				"tls":         map[string]any{"enabled": true, "server_name": "apple.com", "reality": map[string]any{"enabled": true}},
+			},
+			map[string]any{
+				"type":        "tuic",
+				"tag":         "tuic-init",
+				"listen":      "::",
+				"listen_port": tuicPort,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555", "password": "pass"}},
+				"tls":         map[string]any{"enabled": true, "server_name": "tuic.example.test", "certificate_path": cert1, "key_path": key1},
+			},
+		},
+	}
+	initBytes, _ := json.MarshalIndent(initCfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(tmpDir, "singbox_config.json"), initBytes, 0644); err != nil {
+		t.Fatalf("写入初始配置失败: %v", err)
+	}
+
+	createHandler := apiNodeCreatePresetHandler(nil)
+	postCreate := func(payload map[string]any) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/node/create_preset", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		createHandler(rec, req)
+		return rec
+	}
+
+	// 1. 其他三类基础预设仍然严格拦截重复创建
+	for _, preset := range []string{"vless_argo", "vless_reality", "tuic_hy2"} {
+		rec := postCreate(map[string]any{"preset": preset, "domain": "dup.example.test"})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("基础预设 %s 已存在时应返回 400，实际: %d body=%s", preset, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. 连续无限制创建 3 个 vless-cdn-tls 节点（2 个自动分配端口 + 1 个指定空闲端口）
+	explicitPort := findFreePortExcluding(0, map[int]bool{argoPort: true, realityPort: true, tuicPort: true})
+	for i, tc := range []map[string]any{
+		{"preset": "vless_cdn_tls", "domain": "cdn1.example.test", "port": 0, "cert_type": "custom", "cert_file": cert1, "key_file": key1},
+		{"preset": "vless_cdn_tls", "domain": "cdn2.example.test", "port": 0, "cert_type": "custom", "cert_file": cert2, "key_file": key2},
+		{"preset": "vless_cdn_tls", "domain": "cdn3.example.test", "port": explicitPort, "cert_type": "custom", "cert_file": cert3, "key_file": key3},
+	} {
+		rec := postCreate(tc)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("第 %d 个 vless-cdn-tls 创建失败: status=%d body=%s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. 尝试复用已被占用的端口创建第 4 个 vless-cdn-tls，必须被端口冲突校验拦截
+	recConflict := postCreate(map[string]any{
+		"preset":    "vless_cdn_tls",
+		"domain":    "cdn4.example.test",
+		"port":      explicitPort,
+		"cert_type": "custom",
+		"cert_file": cert1,
+		"key_file":  key1,
+	})
+	if recConflict.Code != http.StatusBadRequest {
+		t.Errorf("重复端口创建 vless-cdn-tls 应返回 400，实际: %d body=%s", recConflict.Code, recConflict.Body.String())
+	}
+
+	// 4. 核验配置中 3 个 vless-cdn-tls 的 tag 唯一、端口互不冲突
+	sb, err := DetectSingBox(tmpDir)
+	if err != nil {
+		t.Fatalf("DetectSingBox 失败: %v", err)
+	}
+	cfg, err := sb.loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig 失败: %v", err)
+	}
+	inbs, _ := cfg["inbounds"].([]any)
+	if len(inbs) != 6 {
+		t.Fatalf("期望共 6 个入站(3基础+3cdn)，实际: %d", len(inbs))
+	}
+	seenTags := map[string]bool{}
+	seenPorts := map[int]bool{}
+	for _, raw := range inbs {
+		m := raw.(map[string]any)
+		tag, _ := m["tag"].(string)
+		port := int(getFloat(m["listen_port"]))
+		if seenTags[tag] {
+			t.Errorf("检测到重复 tag: %s", tag)
+		}
+		seenTags[tag] = true
+		if seenPorts[port] {
+			t.Errorf("检测到重复监听端口: %d (tag=%s)", port, tag)
+		}
+		seenPorts[port] = true
+	}
+
+	// 5. 核验 /api/node/preset_info 返回 count=3, allow_multiple=true, nodes=3 且推荐端口不冲突
+	infoReq := httptest.NewRequest(http.MethodGet, "/api/node/preset_info", nil)
+	infoRec := httptest.NewRecorder()
+	apiNodePresetInfoHandler(infoRec, infoReq)
+	if infoRec.Code != http.StatusOK {
+		t.Fatalf("preset_info 失败: %d %s", infoRec.Code, infoRec.Body.String())
+	}
+	var infoResp struct {
+		CdnDefaultPort int                           `json:"cdn_default_port"`
+		ExistingNodes  map[string]ExistingPresetInfo `json:"existing_nodes"`
+	}
+	if err := json.Unmarshal(infoRec.Body.Bytes(), &infoResp); err != nil {
+		t.Fatalf("解析 preset_info 响应失败: %v", err)
+	}
+	cdnInfo := infoResp.ExistingNodes["vless_cdn_tls"]
+	if !cdnInfo.Exists || cdnInfo.Count != 3 || !cdnInfo.AllowMultiple || len(cdnInfo.Nodes) != 3 {
+		t.Errorf("preset_info vless_cdn_tls 信息不符预期: %+v", cdnInfo)
+	}
+	if seenPorts[infoResp.CdnDefaultPort] {
+		t.Errorf("cdn_default_port (%d) 与已占用端口冲突: %v", infoResp.CdnDefaultPort, seenPorts)
+	}
+	if infoResp.ExistingNodes["vless_argo"].AllowMultiple || infoResp.ExistingNodes["vless_reality"].AllowMultiple || infoResp.ExistingNodes["tuic_hy2"].AllowMultiple {
+		t.Errorf("其他基础预设的 allow_multiple 必须为 false")
+	}
+
+	// 6. 单独为第 1 个 vless-cdn-tls (baseID=4000) 换绑证书，验证不干扰第 2/3 个节点
+	if err := updateCdnTLSCert(tmpDir, 4000, "cdn1-new.example.test", cert1New, key1New); err != nil {
+		t.Fatalf("updateCdnTLSCert 失败: %v", err)
+	}
+	cfgAfterCert, _ := sb.loadConfig()
+	inbsAfterCert, _ := cfgAfterCert["inbounds"].([]any)
+	ibCdn1 := inbsAfterCert[3].(map[string]any)
+	ibCdn2 := inbsAfterCert[4].(map[string]any)
+	if ibCdn1["tls"].(map[string]any)["server_name"] != "cdn1-new.example.test" ||
+		ibCdn1["tls"].(map[string]any)["certificate_path"] != cert1New {
+		t.Errorf("cdn1 证书换绑未生效: %+v", ibCdn1["tls"])
+	}
+	if ibCdn2["tls"].(map[string]any)["server_name"] != "cdn2.example.test" ||
+		ibCdn2["tls"].(map[string]any)["certificate_path"] != cert2 {
+		t.Errorf("cdn1 证书换绑意外干扰了 cdn2: %+v", ibCdn2["tls"])
+	}
+}
+
+func TestVlessCdnTLS_Delete_SingBox_And_StrictGuard(t *testing.T) {
+	tmpDir := t.TempDir()
+	origDir := basePathDir
+	basePathDir = tmpDir
+	defer func() {
+		basePathDir = origDir
+		configurePanel("")
+		invalidateInbounds()
+		branchToggleMu.Lock()
+		disabledBranches = make(map[string]bool)
+		branchTogglePath = ""
+		branchToggleMu.Unlock()
+	}()
+
+	_ = os.WriteFile(filepath.Join(tmpDir, "panel_mode"), []byte("sing-box\n"), 0644)
+	configurePanel(tmpDir)
+	initBranchToggle(tmpDir)
+	invalidateInbounds()
+
+	cert1, key1 := generateTestSelfSignedCert(t, filepath.Join(tmpDir, "d1"), "cdn-del1.example.test")
+	cert2, key2 := generateTestSelfSignedCert(t, filepath.Join(tmpDir, "d2"), "cdn-del2.example.test")
+
+	argoPort := findFreePort(0)
+	cdn1Port := findFreePortExcluding(0, map[int]bool{argoPort: true})
+	realityPort := findFreePortExcluding(0, map[int]bool{argoPort: true, cdn1Port: true})
+	cdn2Port := findFreePortExcluding(0, map[int]bool{argoPort: true, cdn1Port: true, realityPort: true})
+
+	initCfg := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-argo-base",
+				"listen":      "127.0.0.1",
+				"listen_port": argoPort,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555"}},
+				"transport":   map[string]any{"type": "ws", "path": "/wsargo", "headers": map[string]any{"Host": "argo.example.test"}},
+			},
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-cdn-tls-aaa1",
+				"listen":      "::",
+				"listen_port": cdn1Port,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555"}},
+				"tls":         map[string]any{"enabled": true, "server_name": "cdn-del1.example.test", "alpn": []string{"http/1.1"}, "certificate_path": cert1, "key_path": key1},
+				"transport":   map[string]any{"type": "ws", "path": "/ws1111aaaa", "headers": map[string]any{"Host": "cdn-del1.example.test"}},
+			},
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-reality-base",
+				"listen":      "::",
+				"listen_port": realityPort,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision"}},
+				"tls":         map[string]any{"enabled": true, "server_name": "apple.com", "reality": map[string]any{"enabled": true}},
+			},
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-cdn-tls-bbb2",
+				"listen":      "::",
+				"listen_port": cdn2Port,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555"}},
+				"tls":         map[string]any{"enabled": true, "server_name": "cdn-del2.example.test", "alpn": []string{"http/1.1"}, "certificate_path": cert2, "key_path": key2},
+				"transport":   map[string]any{"type": "ws", "path": "/ws2222bbbb", "headers": map[string]any{"Host": "cdn-del2.example.test"}},
+			},
+		},
+	}
+	initBytes, _ := json.MarshalIndent(initCfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(tmpDir, "singbox_config.json"), initBytes, 0644); err != nil {
+		t.Fatalf("写入初始配置失败: %v", err)
+	}
+
+	sb, err := DetectSingBox(tmpDir)
+	if err != nil {
+		t.Fatalf("DetectSingBox 失败: %v", err)
+	}
+	sb.saveRawInboundAddrs(map[string][]map[string]any{
+		"vless-cdn-tls-aaa1": {{"server": "cdn-del1.example.test", "server_port": cdn1Port}},
+		"vless-cdn-tls-bbb2": {{"server": "cdn-del2.example.test", "server_port": cdn2Port}},
+	})
+
+	t1 := &Tunnel{
+		Slot: 1, Port: findFreePort(0), Status: "up", TargetRegion: "JP", TargetPoolType: "residential",
+		Node: Node{HostName: "jp-shared.test.net", CountryCode: "JP"},
+	}
+	t2 := &Tunnel{
+		Slot: 2, Port: findFreePort(0), Status: "up", TargetRegion: "US", TargetPoolType: "residential",
+		Node: Node{HostName: "us-only.test.net", CountryCode: "US"},
+	}
+	tunnels := []*Tunnel{t1, t2}
+	mgr := &Manager{
+		tunnels: map[int]*Tunnel{1: t1, 2: t2},
+	}
+
+	// 为 argo(1000)、cdn1(2000)、cdn2(4000) 添加分支，其中 cdn1 挂 2 个分支
+	if _, err := sb.CloneToTunnels(1000, []string{"jp-shared.test.net"}, tunnels); err != nil {
+		t.Fatalf("CloneToTunnels(1000) 失败: %v", err)
+	}
+	if _, err := sb.CloneToTunnels(2000, []string{"jp-shared.test.net", "us-only.test.net"}, tunnels); err != nil {
+		t.Fatalf("CloneToTunnels(2000) 失败: %v", err)
+	}
+	if _, err := sb.CloneToTunnels(4000, []string{"jp-shared.test.net"}, tunnels); err != nil {
+		t.Fatalf("CloneToTunnels(4000) 失败: %v", err)
+	}
+
+	// 禁用 cdn1 直连及分支、禁用 cdn2 直连（但保留 cdn2 分流分支开启）、禁用 reality 直连（全关）
+	_ = setBranchEnabled("vless-cdn-tls-aaa1", cdn1Port, false)
+	_ = setBranchEnabled("vless-cdn-tls-aaa1 (家宽-日本)", cdn1Port, false)
+	_ = setBranchEnabled("vless-cdn-tls-bbb2", cdn2Port, false)
+	_ = setBranchEnabled("vless-reality-base", realityPort, false)
+	invalidateInbounds()
+
+	// 1. 核查 ExitsOf() 返回的 is_cdn_tls / deletable / enabled 语义
+	view := mgr.ExitsOf()
+	nodeByName := map[string]GroupedNode{}
+	for _, n := range view.Nodes {
+		nodeByName[n.Name] = n
+	}
+	if nodeByName["vless-argo-base"].IsCdnTLS || nodeByName["vless-argo-base"].Deletable || !nodeByName["vless-argo-base"].Enabled {
+		t.Errorf("vless-argo-base 标记异常: %+v", nodeByName["vless-argo-base"])
+	}
+	if nodeByName["vless-reality-base"].IsCdnTLS || nodeByName["vless-reality-base"].Deletable || nodeByName["vless-reality-base"].Enabled {
+		t.Errorf("vless-reality-base(已关) 标记异常: %+v", nodeByName["vless-reality-base"])
+	}
+	if !nodeByName["vless-cdn-tls-aaa1"].IsCdnTLS || !nodeByName["vless-cdn-tls-aaa1"].Deletable {
+		t.Errorf("vless-cdn-tls-aaa1 应为可删除 CDN 节点: %+v", nodeByName["vless-cdn-tls-aaa1"])
+	}
+	if !nodeByName["vless-cdn-tls-bbb2"].IsCdnTLS || !nodeByName["vless-cdn-tls-bbb2"].Deletable || !nodeByName["vless-cdn-tls-bbb2"].Enabled {
+		t.Errorf("vless-cdn-tls-bbb2 基础关但分流开，enabled 应为 true: %+v", nodeByName["vless-cdn-tls-bbb2"])
+	}
+
+	// 2. 通过 HTTP Handler 测试严格删除校验
+	delHandler := apiNodeDeleteHandler(mgr)
+	callDelete := func(method string, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/node/delete", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		delHandler(rec, req)
+		return rec
+	}
+
+	if rec := callDelete(http.MethodGet, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET /api/node/delete 应返回 405，实际: %d", rec.Code)
+	}
+	if rec := callDelete(http.MethodPost, `{"id":0}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("id=0 应返回 400，实际: %d", rec.Code)
+	}
+	if rec := callDelete(http.MethodPost, `{"id":2002}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("分支 ID 2002 应返回 400，实际: %d", rec.Code)
+	}
+	if rec := callDelete(http.MethodPost, `{"id":9000}`); rec.Code != http.StatusNotFound {
+		t.Errorf("不存在节点 9000 应返回 404，实际: %d", rec.Code)
+	}
+	if rec := callDelete(http.MethodPost, `{"id":1000}`); rec.Code != http.StatusForbidden {
+		t.Errorf("禁止删除 vless-argo(1000)，应返回 403，实际: %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := callDelete(http.MethodPost, `{"id":3000}`); rec.Code != http.StatusForbidden {
+		t.Errorf("禁止删除 vless-reality(3000)，应返回 403，实际: %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. 删除中间的 vless-cdn-tls-aaa1 (id=2000)
+	recDel := callDelete(http.MethodPost, `{"id":2000}`)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("删除 vless-cdn-tls-aaa1(2000) 失败: status=%d body=%s", recDel.Code, recDel.Body.String())
+	}
+	var delResp struct {
+		OK              bool   `json:"ok"`
+		ID              int    `json:"id"`
+		Tag             string `json:"tag"`
+		RemovedBranches int    `json:"removed_branches"`
+		Message         string `json:"message"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("解析删除响应失败: %v", err)
+	}
+	if !delResp.OK || delResp.Tag != "vless-cdn-tls-aaa1" || delResp.RemovedBranches != 2 {
+		t.Errorf("删除响应不符合预期: %+v", delResp)
+	}
+
+	// 4. 验证清理完整性与后续存活节点无损重映射 (4000 -> 3000)
+	cfgAfter, err := sb.loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig 失败: %v", err)
+	}
+	inbsAfter, _ := cfgAfter["inbounds"].([]any)
+	if len(inbsAfter) != 3 {
+		t.Fatalf("删除后应剩余 3 个入站，实际: %d", len(inbsAfter))
+	}
+	// 新顺序: [0]=vless-argo-base(1000), [1]=vless-reality-base(2000), [2]=vless-cdn-tls-bbb2(3000)
+	cdn2After := inbsAfter[2].(map[string]any)
+	if cdn2After["tag"] != "vless-cdn-tls-bbb2" {
+		t.Fatalf("第 3 个入站应为 vless-cdn-tls-bbb2，实际: %v", cdn2After["tag"])
+	}
+	foundRemappedUser := false
+	for _, uRaw := range cdn2After["users"].([]any) {
+		if uMap, ok := uRaw.(map[string]any); ok {
+			if uMap["name"] == "soutu3000_s1" {
+				foundRemappedUser = true
+			}
+			if uMap["name"] == "soutu4000_s1" {
+				t.Errorf("vless-cdn-tls-bbb2 的分流用户未完成重映射，仍残留 soutu4000_s1")
+			}
+		}
+	}
+	if !foundRemappedUser {
+		t.Errorf("vless-cdn-tls-bbb2 前移后应存在重映射分流用户 soutu3000_s1，实际 users=%+v", cdn2After["users"])
+	}
+
+	// 验证路由规则：无 soutu2000_* 残留，保留 soutu1000_s1 且 soutu3000_s1 指向共享隧道
+	routeAfter := cfgAfter["route"].(map[string]any)
+	rulesAfter, _ := routeAfter["rules"].([]any)
+	hasArgoRoute := false
+	hasCdn2RemappedRoute := false
+	for _, rRaw := range rulesAfter {
+		rMap, ok := rRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		ob, _ := rMap["outbound"].(string)
+		for _, au := range toSUITagSlice(rMap["auth_user"]) {
+			if strings.HasPrefix(au, "soutu2000_") {
+				t.Errorf("被删节点 2000 的分流路由仍残留: %+v", rMap)
+			}
+			if au == "soutu1000_s1" && ob == "soutjpsharedtestnet" {
+				hasArgoRoute = true
+			}
+			if au == "soutu3000_s1" && ob == "soutjpsharedtestnet" {
+				hasCdn2RemappedRoute = true
+			}
+		}
+	}
+	if !hasArgoRoute || !hasCdn2RemappedRoute {
+		t.Errorf("存活节点分流路由丢失: hasArgoRoute=%v hasCdn2RemappedRoute=%v rules=%+v", hasArgoRoute, hasCdn2RemappedRoute, rulesAfter)
+	}
+
+	// 验证共享隧道池出站完好无损
+	obTags := map[string]bool{}
+	for _, oRaw := range cfgAfter["outbounds"].([]any) {
+		if oMap, ok := oRaw.(map[string]any); ok {
+			if tg, _ := oMap["tag"].(string); tg != "" {
+				obTags[tg] = true
+			}
+		}
+	}
+	if !obTags["soutjpsharedtestnet"] || !obTags["soutusonlytestnet"] {
+		t.Errorf("删除节点不应误伤共享隧道池出站: %+v", obTags)
+	}
+
+	// 验证持久化绑定：无 2000 残留，4000 已更新为 3000
+	bindingsAfter := sb.loadBranchBindings()
+	has3000Binding := false
+	for _, b := range bindingsAfter {
+		if b.TemplateID == 2000 {
+			t.Errorf("被删节点 2000 的 branchBinding 未清理: %+v", b)
+		}
+		if b.TemplateID == 3000 && b.Slot == 1 {
+			has3000Binding = true
+		}
+	}
+	if !has3000Binding {
+		t.Errorf("前移节点 4000->3000 的 branchBinding 未正确重映射: %+v", bindingsAfter)
+	}
+
+	// 验证 addrs 与 disabled_branches 均已清理被删节点且未误伤存活节点
+	rawAddrsAfter := sb.loadRawInboundAddrs()
+	if _, ok := rawAddrsAfter["vless-cdn-tls-aaa1"]; ok {
+		t.Errorf("singbox_inbound_addrs.json 仍残留被删节点 vless-cdn-tls-aaa1")
+	}
+	if _, ok := rawAddrsAfter["vless-cdn-tls-bbb2"]; !ok {
+		t.Errorf("存活节点 vless-cdn-tls-bbb2 的 addrs 记录被误删")
+	}
+	if !isBranchEnabled("vless-cdn-tls-aaa1", cdn1Port) || !isBranchEnabled("vless-cdn-tls-aaa1 (家宽-日本)", cdn1Port) {
+		t.Errorf("disabled_branches 中被删节点的开关状态未清理")
+	}
+	if isBranchEnabled("vless-cdn-tls-bbb2", cdn2Port) {
+		t.Errorf("存活节点 vless-cdn-tls-bbb2 的禁用状态被误清除")
+	}
+}
+
+func TestVlessCdnTLS_SUI_MultiCreate_And_DeleteWithBranches(t *testing.T) {
+	tmpDir := t.TempDir()
+	initBranchToggle(tmpDir)
+	defer func() {
+		branchToggleMu.Lock()
+		disabledBranches = make(map[string]bool)
+		branchTogglePath = ""
+		branchToggleMu.Unlock()
+	}()
+
+	// 模拟完整的 s-ui 状态机
+	nextInbID := 10
+	nextTLSID := 10
+	restarted := false
+
+	inbounds := []map[string]any{
+		{
+			"id": float64(1), "type": "vless", "tag": "vless-argo-1111", "tls_id": float64(0),
+			"listen": "127.0.0.1", "listen_port": float64(2082),
+			"transport": map[string]any{"type": "ws", "path": "/wsargo"},
+		},
+		{
+			"id": float64(2), "type": "vless", "tag": "vless-reality-2222", "tls_id": float64(1),
+			"listen": "::", "listen_port": float64(2083),
+		},
+	}
+	tlsList := []map[string]any{
+		{"id": float64(1), "name": "reality", "server": map[string]any{"enabled": true, "reality": map[string]any{"enabled": true}}},
+	}
+	clients := []map[string]any{
+		{
+			"id": float64(1), "enable": true, "name": "admin", "remark": "",
+			"inbounds": []any{float64(1), float64(2)},
+			"config":   map[string]any{"vless": map[string]any{"name": "admin", "uuid": "aaaa-bbbb"}},
+			"links":    []any{},
+		},
+	}
+	routeRules := []any{
+		map[string]any{"action": "route", "auth_user": []any{"soutu1_s1"}, "outbound": "soutjphome"},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/inbounds"):
+			if qID := r.URL.Query().Get("id"); qID != "" {
+				var matched []map[string]any
+				for _, ib := range inbounds {
+					if intToStr(int(getFloat(ib["id"]))) == qID {
+						matched = append(matched, ib)
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"inbounds": matched}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"inbounds": inbounds}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tls"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"tls": tlsList}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/clients"):
+			if qID := r.URL.Query().Get("id"); qID != "" {
+				var matched []map[string]any
+				for _, c := range clients {
+					if intToStr(int(getFloat(c["id"]))) == qID {
+						matched = append(matched, c)
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"clients": matched}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"clients": clients}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/config"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"obj": map[string]any{
+					"config": map[string]any{
+						"route": map[string]any{
+							"rules": routeRules,
+							"final": "direct",
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restartSb"):
+			restarted = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/save"):
+			_ = r.ParseForm()
+			objType := r.FormValue("object")
+			action := r.FormValue("action")
+			dataStr := r.FormValue("data")
+			switch objType {
+			case "tls":
+				var p map[string]any
+				_ = json.Unmarshal([]byte(dataStr), &p)
+				if action == "new" {
+					p["id"] = float64(nextTLSID)
+					nextTLSID++
+					tlsList = append(tlsList, p)
+				} else {
+					for i, tItem := range tlsList {
+						if int(getFloat(tItem["id"])) == int(getFloat(p["id"])) {
+							tlsList[i] = p
+							break
+						}
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"id": p["id"]}})
+			case "inbounds":
+				if action == "del" {
+					var delID int
+					_ = json.Unmarshal([]byte(dataStr), &delID)
+					var next []map[string]any
+					for _, ib := range inbounds {
+						if int(getFloat(ib["id"])) != delID {
+							next = append(next, ib)
+						}
+					}
+					inbounds = next
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+					return
+				}
+				var p map[string]any
+				_ = json.Unmarshal([]byte(dataStr), &p)
+				if action == "new" {
+					p["id"] = float64(nextInbID)
+					nextInbID++
+					inbounds = append(inbounds, p)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"id": p["id"]}})
+			case "clients":
+				if action == "del" {
+					var delID int
+					_ = json.Unmarshal([]byte(dataStr), &delID)
+					var next []map[string]any
+					for _, c := range clients {
+						if int(getFloat(c["id"])) != delID {
+							next = append(next, c)
+						}
+					}
+					clients = next
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+					return
+				}
+				var p map[string]any
+				_ = json.Unmarshal([]byte(dataStr), &p)
+				if action == "new" {
+					p["id"] = float64(len(clients) + 100)
+					clients = append(clients, p)
+				} else {
+					for i, c := range clients {
+						if int(getFloat(c["id"])) == int(getFloat(p["id"])) {
+							clients[i] = p
+							break
+						}
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			case "config":
+				var p map[string]any
+				_ = json.Unmarshal([]byte(dataStr), &p)
+				if rObj, ok := p["route"].(map[string]any); ok {
+					if rr, ok := rObj["rules"].([]any); ok {
+						routeRules = rr
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			}
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{}})
+		}
+	}))
+	defer ts.Close()
+
+	tsURL, _ := url.Parse(ts.URL)
+	mockPort := 80
+	if pStr := tsURL.Port(); pStr != "" {
+		if pv, ok := (&big.Int{}).SetString(pStr, 10); ok {
+			mockPort = int(pv.Int64())
+		}
+	}
+	mockSUI := &SUI{
+		Host:     tsURL.Hostname(),
+		Port:     mockPort,
+		BasePath: "/",
+		Scheme:   tsURL.Scheme,
+		token:    "test-token",
+		client:   ts.Client(),
+		workDir:  tmpDir,
+	}
+
+	// 1. 连续创建 2 个 vless-cdn-tls 节点，验证 tag 唯一、端口不冲突、主客户端正确绑定
+	tag1, err := createSUICdnTLSNodeWithClient(mockSUI, "cdn1.sui.test", 2053, "", "/home/ssc/cdn1.sui.test/fullchain.pem", "/home/ssc/cdn1.sui.test/privkey.pem")
+	if err != nil {
+		t.Fatalf("创建第 1 个 s-ui vless-cdn-tls 失败: %v", err)
+	}
+	tag2, err := createSUICdnTLSNodeWithClient(mockSUI, "cdn2.sui.test", 2087, "", "/home/ssc/cdn2.sui.test/fullchain.pem", "/home/ssc/cdn2.sui.test/privkey.pem")
+	if err != nil {
+		t.Fatalf("创建第 2 个 s-ui vless-cdn-tls 失败: %v", err)
+	}
+	if tag1 == tag2 {
+		t.Errorf("两个 s-ui vless-cdn-tls 节点 tag 冲突: %s", tag1)
+	}
+	// 端口冲突拦截
+	if _, err := createSUICdnTLSNodeWithClient(mockSUI, "cdn3.sui.test", 2053, "", "/home/ssc/cdn3.sui.test/fullchain.pem", "/home/ssc/cdn3.sui.test/privkey.pem"); err == nil {
+		t.Errorf("重复端口 2053 创建 s-ui vless-cdn-tls 应报错")
+	}
+
+	// 2. 为第 1 个 vless-cdn-tls (id=10) 挂载 2 个分流客户端与路由，为第 2 个 (id=11) 挂载 1 个分流客户端与路由
+	clients = append(clients,
+		map[string]any{"id": float64(201), "enable": true, "name": "soutu10_s1", "inbounds": []any{float64(10)}},
+		map[string]any{"id": float64(202), "enable": true, "name": "soutu10_s2", "inbounds": []any{float64(10)}},
+		map[string]any{"id": float64(203), "enable": true, "name": "soutu11_s1", "inbounds": []any{float64(11)}},
+	)
+	routeRules = append(routeRules,
+		map[string]any{"action": "route", "auth_user": []any{"soutu10_s1"}, "outbound": "soutjphome"},
+		map[string]any{"action": "route", "auth_user": []any{"soutu10_s2", "soutu11_s1"}, "outbound": "soutushome"},
+	)
+	saveBranchBinding(tmpDir, branchBinding{TemplateID: 10, Slot: 1, Host: "jp-home"})
+	saveBranchBinding(tmpDir, branchBinding{TemplateID: 10, Slot: 2, Host: "us-home"})
+	saveBranchBinding(tmpDir, branchBinding{TemplateID: 11, Slot: 1, Host: "us-home"})
+	_ = setBranchEnabled(tag1, 2053, false)
+
+	// 3. 严禁删除非 vless-cdn-tls 基础节点 (argo=1, reality=2)
+	if _, code, err := mockSUI.DeleteCdnTLSInbound(1, nil); err == nil || code != http.StatusForbidden {
+		t.Errorf("s-ui 禁止删除 vless-argo(1)，期望 403，实际: code=%d err=%v", code, err)
+	}
+	if _, code, err := mockSUI.DeleteCdnTLSInbound(2, nil); err == nil || code != http.StatusForbidden {
+		t.Errorf("s-ui 禁止删除 vless-reality(2)，期望 403，实际: code=%d err=%v", code, err)
+	}
+	if _, code, err := mockSUI.DeleteCdnTLSInbound(999, nil); err == nil || code != http.StatusNotFound {
+		t.Errorf("s-ui 删除不存在节点应返回 404，实际: code=%d err=%v", code, err)
+	}
+
+	// 4. 删除第 1 个 vless-cdn-tls (id=10)
+	res, code, err := mockSUI.DeleteCdnTLSInbound(10, nil)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("s-ui DeleteCdnTLSInbound(10) 失败: code=%d err=%v", code, err)
+	}
+	if res.Tag != tag1 || res.RemovedBranches != 2 {
+		t.Errorf("s-ui 删除结果不符预期: %+v", res)
+	}
+	if !restarted {
+		t.Errorf("s-ui 删除节点后未触发 restartSb 重载")
+	}
+
+	// 验证入站 10 已删除，入站 1、2、11 保留
+	inbIDSet := map[int]bool{}
+	for _, ib := range inbounds {
+		inbIDSet[int(getFloat(ib["id"]))] = true
+	}
+	if inbIDSet[10] || !inbIDSet[1] || !inbIDSet[2] || !inbIDSet[11] {
+		t.Errorf("s-ui 删除后入站集合异常: %+v", inbIDSet)
+	}
+
+	// 验证分流客户端 soutu10_s1/soutu10_s2 已删，主客户端 admin 与 soutu11_s1 保留，且 admin.inbounds 不再含 10
+	cliNames := map[string]map[string]any{}
+	for _, c := range clients {
+		n, _ := c["name"].(string)
+		cliNames[n] = c
+	}
+	if _, ok := cliNames["soutu10_s1"]; ok {
+		t.Errorf("分流客户端 soutu10_s1 未清理")
+	}
+	if _, ok := cliNames["soutu10_s2"]; ok {
+		t.Errorf("分流客户端 soutu10_s2 未清理")
+	}
+	if _, ok := cliNames["soutu11_s1"]; !ok {
+		t.Errorf("存活节点分流客户端 soutu11_s1 被误删")
+	}
+	adminCli, ok := cliNames["admin"]
+	if !ok {
+		t.Fatalf("主客户端 admin 绝不能被删除")
+	}
+	for _, rawID := range adminCli["inbounds"].([]any) {
+		if int(getFloat(rawID)) == 10 {
+			t.Errorf("主客户端 admin 仍残留已删除入站 ID=10: %+v", adminCli["inbounds"])
+		}
+	}
+
+	// 验证路由规则：soutu10_* 已清理，soutu1_s1 和共享规则中的 soutu11_s1 完好保留
+	hasArgoRule := false
+	hasCdn2Rule := false
+	for _, rRaw := range routeRules {
+		rMap, ok := rRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, u := range toSUITagSlice(rMap["auth_user"]) {
+			if strings.HasPrefix(u, "soutu10_") {
+				t.Errorf("s-ui 路由规则仍残留被删节点分流用户 %s: %+v", u, rMap)
+			}
+			if u == "soutu1_s1" {
+				hasArgoRule = true
+			}
+			if u == "soutu11_s1" {
+				hasCdn2Rule = true
+			}
+		}
+	}
+	if !hasArgoRule || !hasCdn2Rule {
+		t.Errorf("s-ui 存活节点路由被误删: hasArgoRule=%v hasCdn2Rule=%v rules=%+v", hasArgoRule, hasCdn2Rule, routeRules)
+	}
+
+	// 验证持久化绑定与禁用状态清理
+	bindingsAfter := loadBranchBindings(tmpDir)
+	if len(bindingsAfter) != 1 || bindingsAfter[0].TemplateID != 11 {
+		t.Errorf("s-ui sui_branch_bindings.json 清理异常: %+v", bindingsAfter)
+	}
+	if !isBranchEnabled(tag1, 2053) {
+		t.Errorf("disabled_branches 中被删 s-ui 节点状态未清理")
 	}
 }

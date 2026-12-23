@@ -23,7 +23,7 @@ import (
 )
 
 // version 由构建时通过 -ldflags 注入。
-var version = "v5.3.1"
+var version = "v5.3.2"
 
 var (
 	cgroupV2Path    = "/sys/fs/cgroup/memory.max"
@@ -288,6 +288,7 @@ func main() {
 	mux.HandleFunc("/api/node/add_branch", apiAddNodeBranch(mgr))
 	mux.HandleFunc("/api/node/detail", apiNodeDetail)
 	mux.HandleFunc("/api/node/update", apiNodeUpdate(mgr))
+	mux.HandleFunc("/api/node/delete", apiNodeDeleteHandler(mgr))
 	mux.HandleFunc("/api/jobs", apiJobs(mgr))
 	mux.HandleFunc("/api/jobs/dismiss", apiJobDismiss(mgr))
 	mux.HandleFunc("/api/exits", apiExits(mgr))
