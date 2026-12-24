@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -513,7 +514,8 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 	res := map[string]ExistingPresetInfo{
 		"vless_argo":    {Exists: false},
 		"vless_reality": {Exists: false},
-		"tuic_hy2":      {Exists: false},
+		"tuic":          {Exists: false},
+		"hysteria2":     {Exists: false},
 		"vless_cdn_tls": {Exists: false, AllowMultiple: true},
 	}
 
@@ -640,16 +642,29 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 					}
 				}
 
-				// 4. TUIC / Hysteria2 判定 (协议为 tuic/hy2 或 Tag含 tuic/hy2)
-				if !res["tuic_hy2"].Exists {
-					if typeLower == "tuic" || typeLower == "hy2" || typeLower == "hysteria2" ||
-						strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
-						res["tuic_hy2"] = ExistingPresetInfo{
+				// 4. TUIC 独立判定 (协议为 tuic 或 Tag 含 tuic)
+				if !res["tuic"].Exists {
+					if typeLower == "tuic" || strings.Contains(tagLower, "tuic") {
+						res["tuic"] = ExistingPresetInfo{
 							Exists: true,
 							Count:  1,
 							Tag:    tag,
 							Port:   port,
-							Detail: fmt.Sprintf("Tag: %s (协议: %s, 端口: %d)", tag, typeStr, port),
+							Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
+						}
+					}
+				}
+
+				// 5. Hysteria2 独立判定 (协议为 hy2/hysteria2 或 Tag 含 hy2/hysteria)
+				if !res["hysteria2"].Exists {
+					if typeLower == "hy2" || typeLower == "hysteria2" ||
+						strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
+						res["hysteria2"] = ExistingPresetInfo{
+							Exists: true,
+							Count:  1,
+							Tag:    tag,
+							Port:   port,
+							Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
 						}
 					}
 				}
@@ -727,16 +742,29 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						}
 					}
 
-					// 4. TUIC / Hysteria2 判定
-					if !res["tuic_hy2"].Exists {
-						if typeLower == "tuic" || typeLower == "hy2" || typeLower == "hysteria2" ||
-							strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
-							res["tuic_hy2"] = ExistingPresetInfo{
+					// 4. TUIC 独立判定
+					if !res["tuic"].Exists {
+						if typeLower == "tuic" || strings.Contains(tagLower, "tuic") {
+							res["tuic"] = ExistingPresetInfo{
 								Exists: true,
 								Count:  1,
 								Tag:    tag,
 								Port:   port,
-								Detail: fmt.Sprintf("Tag: %s (协议: %s, 端口: %d)", tag, typeStr, port),
+								Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
+							}
+						}
+					}
+
+					// 5. Hysteria2 独立判定
+					if !res["hysteria2"].Exists {
+						if typeLower == "hy2" || typeLower == "hysteria2" ||
+							strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") {
+							res["hysteria2"] = ExistingPresetInfo{
+								Exists: true,
+								Count:  1,
+								Tag:    tag,
+								Port:   port,
+								Detail: fmt.Sprintf("Tag: %s (端口: %d)", tag, port),
 							}
 						}
 					}
@@ -782,16 +810,27 @@ func detectExistingPresets(workDir string) map[string]ExistingPresetInfo {
 						}
 					}
 				}
-				if !res["tuic_hy2"].Exists {
-					if protoLower == "tuic" || protoLower == "hy2" || protoLower == "hysteria2" ||
-						strings.Contains(tagLower, "tuic") || strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") ||
-						strings.Contains(remLower, "tuic") || strings.Contains(remLower, "hy2") || strings.Contains(remLower, "hysteria") {
-						res["tuic_hy2"] = ExistingPresetInfo{
+				if !res["tuic"].Exists {
+					if protoLower == "tuic" || strings.Contains(tagLower, "tuic") || strings.Contains(remLower, "tuic") {
+						res["tuic"] = ExistingPresetInfo{
 							Exists: true,
 							Count:  1,
 							Tag:    ib.Tag,
 							Port:   ib.Port,
-							Detail: fmt.Sprintf("Tag: %s (协议: %s, 端口: %d)", ib.Tag, ib.Protocol, ib.Port),
+							Detail: fmt.Sprintf("Tag: %s (端口: %d)", ib.Tag, ib.Port),
+						}
+					}
+				}
+				if !res["hysteria2"].Exists {
+					if protoLower == "hy2" || protoLower == "hysteria2" ||
+						strings.Contains(tagLower, "hy2") || strings.Contains(tagLower, "hysteria") ||
+						strings.Contains(remLower, "hy2") || strings.Contains(remLower, "hysteria") {
+						res["hysteria2"] = ExistingPresetInfo{
+							Exists: true,
+							Count:  1,
+							Tag:    ib.Tag,
+							Port:   ib.Port,
+							Detail: fmt.Sprintf("Tag: %s (端口: %d)", ib.Tag, ib.Port),
 						}
 					}
 				}
@@ -851,7 +890,7 @@ func apiNodePresetInfoHandler(w http.ResponseWriter, r *http.Request) {
 
 // NodeCreatePresetReq 节点预设创建请求
 type NodeCreatePresetReq struct {
-	Preset   string `json:"preset"` // "vless_argo", "vless_reality", "tuic_hy2", "vless_cdn_tls"
+	Preset   string `json:"preset"` // "vless_argo", "vless_reality", "tuic", "hysteria2", "vless_cdn_tls"
 	Domain   string `json:"domain,omitempty"`
 	Port     int    `json:"port,omitempty"`
 	WSPath   string `json:"ws_path,omitempty"`
@@ -880,7 +919,11 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 		panelMode := getActivePanelMode(workDir)
 		gwStatus := GetGatewayStatus(workDir)
 
-		// 严格防重拦截：仅对基础预设（vless_argo / vless_reality / tuic_hy2）保留单节点防重；
+		if req.Preset == "hy2" {
+			req.Preset = "hysteria2"
+		}
+
+		// 严格防重拦截：仅对基础预设（vless_argo / vless_reality / tuic / hysteria2）保留单节点防重；
 		// vless_cdn_tls 允许无限制创建多个节点。
 		if req.Preset != "vless_cdn_tls" {
 			existing := detectExistingPresets(workDir)
@@ -891,8 +934,10 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 					presetTitle = "VLESS-Argo"
 				case "vless_reality":
 					presetTitle = "VLESS-Reality"
-				case "tuic_hy2":
-					presetTitle = "TUIC / Hysteria2"
+				case "tuic":
+					presetTitle = "TUIC"
+				case "hysteria2":
+					presetTitle = "Hysteria2"
 				}
 				writeJSON(w, http.StatusBadRequest, map[string]string{
 					"error": fmt.Sprintf("已存在 %s 节点 (%s)，如需重新创建请先删除现有节点。", presetTitle, info.Detail),
@@ -994,7 +1039,29 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 				"message": fmt.Sprintf("VLESS-Reality 节点已成功创建 (公网直连端口 %d, 伪装 %s, 免证书)", realityPort, sni),
 			})
 
-		case "tuic_hy2":
+		case "tuic", "hysteria2":
+			proto := req.Preset
+			protoLabel := "TUIC"
+			if proto == "hysteria2" {
+				protoLabel = "Hysteria2"
+			}
+
+			usedPorts := collectUsedInboundPorts(workDir)
+			nodePort := req.Port
+			if nodePort == 0 {
+				nodePort = findFreePortExcluding(0, usedPorts)
+			} else if nodePort < 1 || nodePort > 65535 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "监听端口必须在 1-65535 之间",
+				})
+				return
+			} else if usedPorts[nodePort] {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("监听端口 %d 已被现有节点占用，请更换其他端口", nodePort),
+				})
+				return
+			}
+
 			certDomain := strings.TrimSpace(req.Domain)
 			if certDomain == "" {
 				certDomain = "apple.com"
@@ -1015,15 +1082,15 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 			}
 
 			if panelMode == "s-ui" {
-				err := createSUITuicHy2Nodes(workDir, certDomain, certFile, keyFile, isInsecure)
+				err := createSUISingleQuicNode(workDir, proto, nodePort, certDomain, certFile, keyFile, isInsecure)
 				if err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "s-ui 模式下创建 TUIC/Hysteria2 失败: " + err.Error()})
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("s-ui 模式下创建 %s 失败: %v", protoLabel, err)})
 					return
 				}
 			} else {
-				err := createSingBoxTuicHy2Nodes(workDir, certDomain, certFile, keyFile, isInsecure)
+				err := createSingBoxSingleQuicNode(workDir, proto, nodePort, certDomain, certFile, keyFile, isInsecure)
 				if err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "sing-box 独立模式下创建 TUIC/Hysteria2 失败: " + err.Error()})
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("sing-box 独立模式下创建 %s 失败: %v", protoLabel, err)})
 					return
 				}
 			}
@@ -1031,7 +1098,7 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 			invalidateInbounds()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":      true,
-				"message": fmt.Sprintf("TUIC 与 Hysteria2 高速节点已成功创建并上线 (域名 %s, 自签/免证书: %v)", certDomain, isInsecure),
+				"message": fmt.Sprintf("%s 节点已成功创建并上线 (端口 %d, 域名 %s, 自签/免证书: %v)", protoLabel, nodePort, certDomain, isInsecure),
 			})
 
 		case "vless_cdn_tls":
@@ -1387,16 +1454,16 @@ func createSUIRealityNode(workDir string, realityPort int, sni string) error {
 	return nil
 }
 
-func createSUITuicHy2Nodes(workDir, certDomain, certFile, keyFile string, isInsecure bool) error {
+var quicToolEnvMu sync.Mutex
+
+func createSUISingleQuicNode(workDir, proto string, port int, certDomain, certFile, keyFile string, isInsecure bool) error {
 	sui, err := DetectSUI(workDir)
 	if err != nil {
 		return err
 	}
 
-	tuicPort := findFreePort(0)
-	hy2Port := findFreePort(0)
-	for hy2Port == tuicPort {
-		hy2Port = findFreePort(0)
+	if port <= 0 {
+		port = findFreePort(0)
 	}
 
 	insecStr := "false"
@@ -1404,21 +1471,106 @@ func createSUITuicHy2Nodes(workDir, certDomain, certFile, keyFile string, isInse
 		insecStr = "true"
 	}
 
-	// 复用 toolSUIApplyTuicHy2
+	quicToolEnvMu.Lock()
+	defer quicToolEnvMu.Unlock()
+	defer func() {
+		_ = os.Unsetenv("TARGET_PROTO")
+		_ = os.Unsetenv("ACTION_MODE")
+		_ = os.Unsetenv("TUIC_PORT")
+		_ = os.Unsetenv("HY2_PORT")
+	}()
+
+	// 仅针对指定协议（tuic 或 hysteria2）独立创建，绝不附带创建另一协议
 	os.Setenv("SUI_API", sui.APIRoot())
 	os.Setenv("SUI_TOKEN", sui.APIToken())
 	os.Setenv("CERT_DOMAIN", certDomain)
 	os.Setenv("CERT_FILE", certFile)
 	os.Setenv("KEY_FILE", keyFile)
 	os.Setenv("IS_INSECURE", insecStr)
-	os.Setenv("ACTION_MODE", "create_both")
-	os.Setenv("TUIC_PORT", strconv.Itoa(tuicPort))
-	os.Setenv("HY2_PORT", strconv.Itoa(hy2Port))
+	os.Setenv("ACTION_MODE", "create_only")
+	os.Setenv("TARGET_PROTO", proto)
+	if proto == "tuic" {
+		os.Setenv("TUIC_PORT", strconv.Itoa(port))
+		os.Setenv("HY2_PORT", "0")
+	} else {
+		os.Setenv("TUIC_PORT", "0")
+		os.Setenv("HY2_PORT", strconv.Itoa(port))
+	}
 	os.Setenv("PUBLIC_IP", hostPublicIP())
 	os.Setenv("CONGESTION_CONTROL", "bbr")
 
 	toolSUIApplyTuicHy2(nil)
 	return nil
+}
+
+// ensureSUIH3TLSTemplate 在 s-ui 中创建或复用用于 TUIC/Hysteria2 的 h3 TLS 模板（name = domain，alpn = ["h3"]）
+func ensureSUIH3TLSTemplate(sui *SUI, certDomain, certFile, keyFile string) (any, error) {
+	var existingID any
+	tlsResp, _ := suiAPICall(sui.APIRoot(), sui.APIToken(), "GET", "tls", nil)
+	if tlsResp != nil {
+		if obj, ok := tlsResp["obj"].(map[string]any); ok {
+			if list, ok := obj["tls"].([]any); ok {
+				for _, t := range list {
+					if m, ok := t.(map[string]any); ok {
+						if m["name"] == certDomain {
+							existingID = m["id"]
+							break
+						}
+						if srv, ok := m["server"].(map[string]any); ok && srv["server_name"] == certDomain {
+							if name, _ := m["name"].(string); !strings.HasPrefix(name, "cdn-tls-") && !strings.Contains(strings.ToLower(name), "reality") {
+								existingID = m["id"]
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	tlsPayload := map[string]any{
+		"name": certDomain,
+		"server": map[string]any{
+			"enabled":          true,
+			"server_name":      certDomain,
+			"alpn":             []string{"h3"},
+			"certificate_path": certFile,
+			"key_path":         keyFile,
+		},
+	}
+	if existingID != nil {
+		tlsPayload["id"] = existingID
+		payBytes, _ := json.Marshal(tlsPayload)
+		_, _ = suiAPICall(sui.APIRoot(), sui.APIToken(), "POST", "save", url.Values{
+			"object": {"tls"},
+			"action": {"edit"},
+			"data":   {string(payBytes)},
+		})
+		return existingID, nil
+	}
+
+	tlsPayload["id"] = 0
+	payBytes, _ := json.Marshal(tlsPayload)
+	_, _ = suiAPICall(sui.APIRoot(), sui.APIToken(), "POST", "save", url.Values{
+		"object": {"tls"},
+		"action": {"new"},
+		"data":   {string(payBytes)},
+	})
+	time.Sleep(300 * time.Millisecond)
+
+	tlsResp2, _ := suiAPICall(sui.APIRoot(), sui.APIToken(), "GET", "tls", nil)
+	if tlsResp2 != nil {
+		if obj, ok := tlsResp2["obj"].(map[string]any); ok {
+			if list, ok := obj["tls"].([]any); ok {
+				for _, t := range list {
+					if m, ok := t.(map[string]any); ok && m["name"] == certDomain {
+						return m["id"], nil
+					}
+				}
+			}
+		}
+	}
+	return nil, fmt.Errorf("未能在 s-ui 中获取新建 TLS 模板 ID (%s)", certDomain)
 }
 
 // ensureSUICdnTLSTemplate 在 s-ui 中创建或复用独立的 CDN TLS 模板（name = "cdn-tls-" + domain，alpn = ["http/1.1"]）
@@ -1862,17 +2014,15 @@ func createSingBoxRealityNode(workDir string, realityPort int, sni string) error
 	return nil
 }
 
-func createSingBoxTuicHy2Nodes(workDir, certDomain, certFile, keyFile string, isInsecure bool) error {
+func createSingBoxSingleQuicNode(workDir, proto string, port int, certDomain, certFile, keyFile string, isInsecure bool) error {
 	sb, err := DetectSingBox(workDir)
 	if err != nil {
 		return err
 	}
 
 	sbConf := getSingboxConfigFile(workDir)
-	tuicPort := findFreePort(0)
-	hy2Port := findFreePort(0)
-	for hy2Port == tuicPort {
-		hy2Port = findFreePort(0)
+	if port <= 0 {
+		port = findFreePortExcluding(0, collectUsedInboundPorts(workDir))
 	}
 
 	insecStr := "false"
@@ -1885,15 +2035,33 @@ func createSingBoxTuicHy2Nodes(workDir, certDomain, certFile, keyFile string, is
 		pubIP = certDomain
 	}
 
+	quicToolEnvMu.Lock()
+	defer quicToolEnvMu.Unlock()
+	defer func() {
+		_ = os.Unsetenv("TARGET_PROTO")
+		_ = os.Unsetenv("TUIC_PORT")
+		_ = os.Unsetenv("HY2_PORT")
+		_ = os.Unsetenv("TUIC_UUID")
+		_ = os.Unsetenv("TUIC_PASS")
+		_ = os.Unsetenv("HY2_PASS")
+	}()
+
+	os.Setenv("WORK_DIR", workDir)
 	os.Setenv("SB_CONF", sbConf)
+	os.Setenv("TARGET_PROTO", proto)
 	os.Setenv("CERT_DOM", certDomain)
 	os.Setenv("CERT_FILE", certFile)
 	os.Setenv("KEY_FILE", keyFile)
-	os.Setenv("TUIC_PORT", strconv.Itoa(tuicPort))
-	os.Setenv("HY2_PORT", strconv.Itoa(hy2Port))
-	os.Setenv("TUIC_UUID", genUUID())
-	os.Setenv("TUIC_PASS", genRandHex(8))
-	os.Setenv("HY2_PASS", genRandHex(8))
+	if proto == "tuic" {
+		os.Setenv("TUIC_PORT", strconv.Itoa(port))
+		os.Setenv("HY2_PORT", "0")
+		os.Setenv("TUIC_UUID", genUUID())
+		os.Setenv("TUIC_PASS", genRandHex(8))
+	} else {
+		os.Setenv("TUIC_PORT", "0")
+		os.Setenv("HY2_PORT", strconv.Itoa(port))
+		os.Setenv("HY2_PASS", genRandHex(8))
+	}
 	os.Setenv("NODE_SERVER", pubIP)
 	os.Setenv("IS_INSECURE", insecStr)
 	os.Setenv("CONGESTION_CTRL", "bbr")
@@ -2089,60 +2257,85 @@ func updateCdnTLSCert(workDir string, inboundID int, certDomain, certFile, keyFi
 	return sb.saveConfig(cfg)
 }
 
-// updateTuicHy2Cert 照着现有的 TUIC 与 Hysteria2 生成逻辑，将新的证书成对应用到现有的两个节点上
-func updateTuicHy2Cert(workDir, certDomain, certFile, keyFile string, isInsecure bool) error {
+// updateSingleQuicCert 仅独立更新指定 TUIC 或 Hysteria2 节点的 TLS 证书，绝不联动修改另一协议节点
+func updateSingleQuicCert(workDir string, inboundID int, certDomain, certFile, keyFile string, isInsecure bool) error {
 	panelMode := getActivePanelMode(workDir)
 	if panelMode == "s-ui" {
 		sui, err := DetectSUI(workDir)
 		if err != nil {
 			return err
 		}
-		insecStr := "false"
-		if isInsecure {
-			insecStr = "true"
+		tlsID, err := ensureSUIH3TLSTemplate(sui, certDomain, certFile, keyFile)
+		if err != nil {
+			return err
 		}
-
-		os.Setenv("SUI_API", sui.APIRoot())
-		os.Setenv("SUI_TOKEN", sui.APIToken())
-		os.Setenv("CERT_DOMAIN", certDomain)
-		os.Setenv("CERT_FILE", certFile)
-		os.Setenv("KEY_FILE", keyFile)
-		os.Setenv("IS_INSECURE", insecStr)
-		os.Setenv("ACTION_MODE", "change_existing_only")
-		os.Setenv("PUBLIC_IP", hostPublicIP())
-		os.Setenv("CONGESTION_CONTROL", "bbr")
-
-		toolSUIApplyTuicHy2(nil)
-		return nil
+		inbounds, err := sui.apiInbounds(inboundID)
+		if err != nil || len(inbounds) == 0 {
+			return fmt.Errorf("获取 s-ui 入站 (ID: %d) 失败: %w", inboundID, err)
+		}
+		inbound := inbounds[0]
+		inbound["tls_id"] = tlsID
+		if rawAddrs, ok := inbound["addrs"].([]any); ok {
+			for _, aRaw := range rawAddrs {
+				if aMap, ok := aRaw.(map[string]any); ok {
+					aMap["tls"] = map[string]any{
+						"enabled":     true,
+						"insecure":    isInsecure,
+						"server_name": certDomain,
+					}
+				}
+			}
+		}
+		return sui.apiSaveInbound("edit", inbound)
 	}
 
-	// sing-box 独立轻量模式
+	// sing-box 独立轻量模式：仅定位并更新目标 inboundID 对应的单个入站
 	sb, err := DetectSingBox(workDir)
 	if err != nil {
 		return err
 	}
-	sbConf := getSingboxConfigFile(workDir)
-	insecStr := "false"
-	if isInsecure {
-		insecStr = "true"
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+
+	cfg, err := sb.loadConfig()
+	if err != nil {
+		return err
 	}
-	pubIP := hostPublicIP()
-	if pubIP == "" {
-		pubIP = certDomain
+	inboundsRaw, _ := cfg["inbounds"].([]any)
+	idx := (inboundID / 1000) - 1
+	if idx < 0 || idx >= len(inboundsRaw) {
+		return fmt.Errorf("节点不存在")
+	}
+	ibMap, ok := inboundsRaw[idx].(map[string]any)
+	if !ok {
+		return fmt.Errorf("节点配置格式无效")
 	}
 
-	os.Setenv("SB_CONF", sbConf)
-	os.Setenv("CERT_DOM", certDomain)
-	os.Setenv("CERT_FILE", certFile)
-	os.Setenv("KEY_FILE", keyFile)
-	os.Setenv("IS_INSECURE", insecStr)
-	os.Setenv("CONGESTION_CTRL", "bbr")
-	os.Setenv("NODE_SERVER", pubIP)
+	ibMap["tls"] = map[string]any{
+		"enabled":          true,
+		"server_name":      certDomain,
+		"alpn":             []string{"h3"},
+		"certificate_path": certFile,
+		"key_path":         keyFile,
+	}
+	if err := sb.saveConfig(cfg); err != nil {
+		return err
+	}
 
-	toolSingboxApplyTuicHy2(nil)
-
-	if cfg, err := sb.loadConfig(); err == nil {
-		_ = sb.syncToEmbedded(cfg)
+	tag, _ := ibMap["tag"].(string)
+	if tag != "" {
+		addrsMap := sb.loadRawInboundAddrs()
+		if list, ok := addrsMap[tag]; ok && len(list) > 0 {
+			for _, item := range list {
+				item["tls"] = map[string]any{
+					"enabled":     true,
+					"insecure":    isInsecure,
+					"server_name": certDomain,
+				}
+			}
+			addrsMap[tag] = list
+			sb.saveRawInboundAddrs(addrsMap)
+		}
 	}
 	return nil
 }

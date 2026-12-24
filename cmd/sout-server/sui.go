@@ -4247,6 +4247,24 @@ func (s *SUI) UpdateNodeConfig(id int, listen string, listenPort int, addrs []No
 	}
 	isCdnTLS := !strings.Contains(inbTagLower, "reality") && inbTypeLower == "vless" &&
 		(strings.Contains(inbTagLower, "cdn") || (inbIsWS && tlsID > 0))
+	isQuicNode := inbTypeLower == "tuic" || inbTypeLower == "hysteria2" || inbTypeLower == "hy2"
+
+	var existingQuicTLS map[string]any
+	if isQuicNode && tlsID > 0 {
+		if rawAddrs, ok := inbound["addrs"].([]any); ok {
+			for _, aRaw := range rawAddrs {
+				if aMap, ok := aRaw.(map[string]any); ok {
+					if tObj, ok := aMap["tls"].(map[string]any); ok && len(tObj) > 0 {
+						existingQuicTLS = make(map[string]any, len(tObj))
+						for k, v := range tObj {
+							existingQuicTLS[k] = v
+						}
+						break
+					}
+				}
+			}
+		}
+	}
 
 	serverName := strings.TrimSpace(sni)
 	var tlsMap map[string]any
@@ -4305,6 +4323,15 @@ func (s *SUI) UpdateNodeConfig(id int, listen string, listenPort int, addrs []No
 					"fingerprint": "chrome",
 				},
 			}
+		} else if isQuicNode && tlsID > 0 && existingQuicTLS != nil {
+			qTLS := make(map[string]any, len(existingQuicTLS))
+			for k, v := range existingQuicTLS {
+				qTLS[k] = v
+			}
+			if serverName != "" {
+				qTLS["server_name"] = serverName
+			}
+			item["tls"] = qTLS
 		} else if tlsID == 0 && tlsEnabled && tlsMap != nil {
 			item["tls"] = tlsMap
 		}

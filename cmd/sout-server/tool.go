@@ -1389,6 +1389,15 @@ func toolSingboxApplyTuicHy2(args []string) {
 
 	tuicP, _ := strconv.Atoi(os.Getenv("TUIC_PORT"))
 	hy2P, _ := strconv.Atoi(os.Getenv("HY2_PORT"))
+	targetProto := strings.ToLower(strings.TrimSpace(os.Getenv("TARGET_PROTO")))
+	applyTuic := targetProto == "" || targetProto == "both" || targetProto == "tuic"
+	applyHy2 := targetProto == "" || targetProto == "both" || targetProto == "hysteria2" || targetProto == "hy2"
+	if !applyTuic {
+		tuicP = 0
+	}
+	if !applyHy2 {
+		hy2P = 0
+	}
 	tuicUUID := os.Getenv("TUIC_UUID")
 	tuicPass := os.Getenv("TUIC_PASS")
 	hy2Pass := os.Getenv("HY2_PASS")
@@ -1423,7 +1432,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 		tg, _ := ib["tag"].(string)
 		lp, _ := ib["listen_port"].(float64)
 		users, _ := ib["users"].([]any)
-		if t == "tuic" && tuicTag == "" {
+		if applyTuic && t == "tuic" && tuicTag == "" {
 			tuicTag = tg
 			if zr, ok := ib["zero_rtt_handshake"].(bool); ok {
 				v := zr
@@ -1442,7 +1451,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 					}
 				}
 			}
-		} else if t == "hysteria2" && hy2Tag == "" {
+		} else if applyHy2 && t == "hysteria2" && hy2Tag == "" {
 			hy2Tag = tg
 			if lp > 0 && hy2P <= 0 {
 				hy2P = int(lp)
@@ -1480,14 +1489,20 @@ func toolSingboxApplyTuicHy2(args []string) {
 		}
 		isOldTuic := t == "tuic" || strings.HasPrefix(tg, "tuic-") || tg == "tuic-in"
 		isOldHy2 := t == "hysteria2" || strings.HasPrefix(tg, "hysteria2-") || tg == "hy2-in"
-		portConflict := (tuicP > 0 && int(lp) == tuicP) || (hy2P > 0 && int(lp) == hy2P)
-		if (tuicP > 0 && isOldTuic) || (hy2P > 0 && isOldHy2) || portConflict {
+		portConflict := (applyTuic && tuicP > 0 && int(lp) == tuicP) || (applyHy2 && hy2P > 0 && int(lp) == hy2P)
+		if (applyTuic && tuicP > 0 && isOldTuic) || (applyHy2 && hy2P > 0 && isOldHy2) || portConflict {
 			continue
 		}
 		cleaned = append(cleaned, ib)
 	}
 
-	if tuicP > 0 {
+	if applyTuic && tuicP > 0 {
+		if tuicUUID == "" {
+			tuicUUID = genUUID()
+		}
+		if tuicPass == "" {
+			tuicPass = genRandHex(8)
+		}
 		tuicInbound := map[string]any{
 			"type":        "tuic",
 			"tag":         tuicTag,
@@ -1515,7 +1530,10 @@ func toolSingboxApplyTuicHy2(args []string) {
 		cleaned = append(cleaned, tuicInbound)
 	}
 
-	if hy2P > 0 {
+	if applyHy2 && hy2P > 0 {
+		if hy2Pass == "" {
+			hy2Pass = genRandHex(8)
+		}
 		cleaned = append(cleaned, map[string]any{
 			"type":                    "hysteria2",
 			"tag":                     hy2Tag,
@@ -1612,7 +1630,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 		baseDirectHosts = []string{h}
 	}
 
-	if tuicP > 0 {
+	if applyTuic && tuicP > 0 {
 		tuicList := make([]any, 0, len(baseDirectHosts))
 		for _, h := range baseDirectHosts {
 			tuicList = append(tuicList, map[string]any{
@@ -1628,7 +1646,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 		addrsData[tuicTag] = tuicList
 	}
 
-	if hy2P > 0 {
+	if applyHy2 && hy2P > 0 {
 		hy2List := make([]any, 0, len(baseDirectHosts))
 		for _, h := range baseDirectHosts {
 			hy2List = append(hy2List, map[string]any{
@@ -1997,6 +2015,9 @@ func toolSUIApplyTuicHy2(args []string) {
 	}
 	tuicPort, _ := strconv.Atoi(os.Getenv("TUIC_PORT"))
 	hy2Port, _ := strconv.Atoi(os.Getenv("HY2_PORT"))
+	targetProto := strings.ToLower(strings.TrimSpace(os.Getenv("TARGET_PROTO")))
+	applyTuic := targetProto == "" || targetProto == "both" || targetProto == "tuic"
+	applyHy2 := targetProto == "" || targetProto == "both" || targetProto == "hysteria2" || targetProto == "hy2"
 
 	if baseURL == "" || certDomain == "" {
 		return
@@ -2111,95 +2132,118 @@ func toolSUIApplyTuicHy2(args []string) {
 		}
 	}
 
-	tuicAddrs := []any{
-		map[string]any{
-			"server":      pubIP,
-			"server_port": tuicPort,
-			"tls": map[string]any{
-				"enabled":     true,
-				"insecure":    isInsecure,
-				"server_name": certDomain,
+	if applyTuic {
+		tuicAddrs := []any{
+			map[string]any{
+				"server":      pubIP,
+				"server_port": tuicPort,
+				"tls": map[string]any{
+					"enabled":     true,
+					"insecure":    isInsecure,
+					"server_name": certDomain,
+				},
 			},
-		},
-	}
-	if existingTuic != nil {
-		if lp, ok := existingTuic["listen_port"].(float64); ok && lp > 0 {
-			tuicPort = int(lp)
-			tuicAddrs[0].(map[string]any)["server_port"] = tuicPort
 		}
-		if actionMode == "change_existing_only" || actionMode == "change_and_fill" {
-			tuicT, _ := existingTuic["tag"].(string)
-			if !strings.HasPrefix(tuicT, "tuic-") || len(tuicT) != 9 {
-				tuicT = fmt.Sprintf("tuic-%s", genRandSuffix())
+		if existingTuic != nil {
+			if lp, ok := existingTuic["listen_port"].(float64); ok && lp > 0 {
+				tuicPort = int(lp)
+				tuicAddrs[0].(map[string]any)["server_port"] = tuicPort
 			}
+			if actionMode == "change_existing_only" || actionMode == "change_and_fill" {
+				tuicT, _ := existingTuic["tag"].(string)
+				if !strings.HasPrefix(tuicT, "tuic-") || len(tuicT) != 9 {
+					tuicT = fmt.Sprintf("tuic-%s", genRandSuffix())
+				}
+				tuicPayload := map[string]any{
+					"id":                 existingTuic["id"],
+					"type":               "tuic",
+					"tag":                tuicT,
+					"tls_id":             newTLSID,
+					"listen":             "::",
+					"listen_port":        tuicPort,
+					"congestion_control": cc,
+					"addrs":              tuicAddrs,
+				}
+				if zr, ok := existingTuic["zero_rtt_handshake"].(bool); ok {
+					tuicPayload["zero_rtt_handshake"] = zr
+				}
+				payBytes, _ := json.Marshal(tuicPayload)
+				_, _ = suiAPICall(baseURL, token, "POST", "save", url.Values{
+					"object": {"inbounds"},
+					"action": {"edit"},
+					"data":   {string(payBytes)},
+				})
+				fmt.Printf("  [✓] TUIC 节点 [%s] 已成功更新 (TLS_ID: %v, 拥塞控制: %s, 多域名: %s:%d)\n", tuicT, newTLSID, cc, pubIP, tuicPort)
+			}
+		} else if actionMode == "create_both" || actionMode == "change_and_fill" || actionMode == "create_only" {
+			tuicTag := fmt.Sprintf("tuic-%s", genRandSuffix())
 			tuicPayload := map[string]any{
-				"id":                 existingTuic["id"],
+				"id":                 0,
 				"type":               "tuic",
-				"tag":                tuicT,
+				"tag":                tuicTag,
 				"tls_id":             newTLSID,
 				"listen":             "::",
 				"listen_port":        tuicPort,
 				"congestion_control": cc,
 				"addrs":              tuicAddrs,
 			}
-			if zr, ok := existingTuic["zero_rtt_handshake"].(bool); ok {
-				tuicPayload["zero_rtt_handshake"] = zr
-			}
 			payBytes, _ := json.Marshal(tuicPayload)
 			_, _ = suiAPICall(baseURL, token, "POST", "save", url.Values{
 				"object": {"inbounds"},
-				"action": {"edit"},
+				"action": {"new"},
 				"data":   {string(payBytes)},
 			})
-			fmt.Printf("  [✓] TUIC 节点 [%s] 已成功更新 (TLS_ID: %v, 拥塞控制: %s, 多域名: %s:%d)\n", tuicT, newTLSID, cc, pubIP, tuicPort)
+			fmt.Printf("  [✓] 已成功创建并上线 TUIC 节点: tag=%s, 端口=%d, 拥塞控制=%s, 多域名=%s:%d\n", tuicTag, tuicPort, cc, pubIP, tuicPort)
 		}
-	} else if actionMode == "create_both" || actionMode == "change_and_fill" {
-		tuicTag := fmt.Sprintf("tuic-%s", genRandSuffix())
-		tuicPayload := map[string]any{
-			"id":                 0,
-			"type":               "tuic",
-			"tag":                tuicTag,
-			"tls_id":             newTLSID,
-			"listen":             "::",
-			"listen_port":        tuicPort,
-			"congestion_control": cc,
-			"addrs":              tuicAddrs,
-		}
-		payBytes, _ := json.Marshal(tuicPayload)
-		_, _ = suiAPICall(baseURL, token, "POST", "save", url.Values{
-			"object": {"inbounds"},
-			"action": {"new"},
-			"data":   {string(payBytes)},
-		})
-		fmt.Printf("  [✓] 已成功创建并上线 TUIC 节点: tag=%s, 端口=%d, 拥塞控制=%s, 多域名=%s:%d\n", tuicTag, tuicPort, cc, pubIP, tuicPort)
+		time.Sleep(300 * time.Millisecond)
 	}
-	time.Sleep(300 * time.Millisecond)
 
-	hy2Addrs := []any{
-		map[string]any{
-			"server":      pubIP,
-			"server_port": hy2Port,
-			"tls": map[string]any{
-				"enabled":     true,
-				"insecure":    isInsecure,
-				"server_name": certDomain,
+	if applyHy2 {
+		hy2Addrs := []any{
+			map[string]any{
+				"server":      pubIP,
+				"server_port": hy2Port,
+				"tls": map[string]any{
+					"enabled":     true,
+					"insecure":    isInsecure,
+					"server_name": certDomain,
+				},
 			},
-		},
-	}
-	if existingHy2 != nil {
-		if lp, ok := existingHy2["listen_port"].(float64); ok && lp > 0 {
-			hy2Port = int(lp)
-			hy2Addrs[0].(map[string]any)["server_port"] = hy2Port
 		}
-		if actionMode == "change_existing_only" || actionMode == "change_and_fill" {
-			hy2T, _ := existingHy2["tag"].(string)
-			if !strings.HasPrefix(hy2T, "hysteria2-") || len(hy2T) != 14 {
-				hy2T = fmt.Sprintf("hysteria2-%s", genRandSuffix())
+		if existingHy2 != nil {
+			if lp, ok := existingHy2["listen_port"].(float64); ok && lp > 0 {
+				hy2Port = int(lp)
+				hy2Addrs[0].(map[string]any)["server_port"] = hy2Port
 			}
+			if actionMode == "change_existing_only" || actionMode == "change_and_fill" {
+				hy2T, _ := existingHy2["tag"].(string)
+				if !strings.HasPrefix(hy2T, "hysteria2-") || len(hy2T) != 14 {
+					hy2T = fmt.Sprintf("hysteria2-%s", genRandSuffix())
+				}
+				hy2Payload := map[string]any{
+					"id":                      existingHy2["id"],
+					"type":                    "hysteria2",
+					"tag":                     hy2T,
+					"tls_id":                  newTLSID,
+					"listen":                  "::",
+					"listen_port":             hy2Port,
+					"ignore_client_bandwidth": true,
+					"addrs":                   hy2Addrs,
+				}
+				payBytes, _ := json.Marshal(hy2Payload)
+				_, _ = suiAPICall(baseURL, token, "POST", "save", url.Values{
+					"object": {"inbounds"},
+					"action": {"edit"},
+					"data":   {string(payBytes)},
+				})
+				fmt.Printf("  [✓] Hysteria2 节点 [%s] 已成功更新 (TLS_ID: %v, 忽略客户端带宽: 开启, 多域名: %s:%d)\n", hy2T, newTLSID, pubIP, hy2Port)
+			}
+		} else if actionMode == "create_both" || actionMode == "change_and_fill" || actionMode == "create_only" {
+			hy2Tag := fmt.Sprintf("hysteria2-%s", genRandSuffix())
 			hy2Payload := map[string]any{
-				"id":                      existingHy2["id"],
+				"id":                      0,
 				"type":                    "hysteria2",
-				"tag":                     hy2T,
+				"tag":                     hy2Tag,
 				"tls_id":                  newTLSID,
 				"listen":                  "::",
 				"listen_port":             hy2Port,
@@ -2209,32 +2253,13 @@ func toolSUIApplyTuicHy2(args []string) {
 			payBytes, _ := json.Marshal(hy2Payload)
 			_, _ = suiAPICall(baseURL, token, "POST", "save", url.Values{
 				"object": {"inbounds"},
-				"action": {"edit"},
+				"action": {"new"},
 				"data":   {string(payBytes)},
 			})
-			fmt.Printf("  [✓] Hysteria2 节点 [%s] 已成功更新 (TLS_ID: %v, 忽略客户端带宽: 开启, 多域名: %s:%d)\n", hy2T, newTLSID, pubIP, hy2Port)
+			fmt.Printf("  [✓] 已成功创建并上线 Hysteria2 节点: tag=%s, 端口=%d, 忽略客户端带宽=开启, 多域名=%s:%d\n", hy2Tag, hy2Port, pubIP, hy2Port)
 		}
-	} else if actionMode == "create_both" || actionMode == "change_and_fill" {
-		hy2Tag := fmt.Sprintf("hysteria2-%s", genRandSuffix())
-		hy2Payload := map[string]any{
-			"id":                      0,
-			"type":                    "hysteria2",
-			"tag":                     hy2Tag,
-			"tls_id":                  newTLSID,
-			"listen":                  "::",
-			"listen_port":             hy2Port,
-			"ignore_client_bandwidth": true,
-			"addrs":                   hy2Addrs,
-		}
-		payBytes, _ := json.Marshal(hy2Payload)
-		_, _ = suiAPICall(baseURL, token, "POST", "save", url.Values{
-			"object": {"inbounds"},
-			"action": {"new"},
-			"data":   {string(payBytes)},
-		})
-		fmt.Printf("  [✓] 已成功创建并上线 Hysteria2 节点: tag=%s, 端口=%d, 忽略客户端带宽=开启, 多域名=%s:%d\n", hy2Tag, hy2Port, pubIP, hy2Port)
+		time.Sleep(300 * time.Millisecond)
 	}
-	time.Sleep(300 * time.Millisecond)
 
 	inbRespLatest, _ := suiAPICall(baseURL, token, "GET", "inbounds", nil)
 	var allInbIDs []any

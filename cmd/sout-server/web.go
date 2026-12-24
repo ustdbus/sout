@@ -271,7 +271,7 @@ option{background:var(--surface-2);color:var(--text);padding:8px}
 .pool-tag{font-size:10px;padding:2px 6px;border-radius:3px;font-weight:600;display:inline-flex;align-items:center;gap:3px}
 .pool-tag.residential{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}
 .pool-tag.datacenter{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent-line)}
-.preset-tab-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:16px;width:100%;box-sizing:border-box}
+.preset-tab-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:16px;width:100%;box-sizing:border-box}
 .preset-port-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center}
 .preset-port-chip{padding:2px 8px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;border-radius:4px;background:var(--surface-2);border:1px solid var(--line);color:var(--dim);cursor:pointer;line-height:1.4}
 .preset-port-chip:hover{border-color:var(--accent);color:var(--accent)}
@@ -717,7 +717,7 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
             <input type="text" id="serverCertSniInput" placeholder="如 cdn.example.com" style="width:100%;font-size:12px;padding:6px 8px;border-radius:4px;border:1px solid var(--line);background:var(--surface-2);color:var(--text)">
           </div>
           <div id="serverCertPairHint" style="font-size:11px;color:var(--dim);line-height:1.4">
-            💡 切换证书后将同步更新 TUIC 与 Hysteria2 节点的 TLS 证书与客户端配置
+            💡 切换证书后仅更新当前节点的服务端 TLS 证书与客户端配置
           </div>
         </div>
       </div>
@@ -1318,7 +1318,7 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
         当前模式: <b id="presetBackendMode" style="color:var(--accent)">检测中...</b>
       </div>
 
-      <!-- 预设选项卡切换按钮 (2x2 响应式网格，保证标题与“已存在”徽章不挤压) -->
+      <!-- 预设选项卡切换按钮 (自适应网格，保证标题与“已存在”徽章不挤压) -->
       <div class="preset-tab-grid">
         <button class="preset-tab-btn active" id="tabBtnVlessReality" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--accent);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
           <div id="tabTitleVlessReality" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">VLESS-Reality</div>
@@ -1326,8 +1326,11 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
         <button class="preset-tab-btn" id="tabBtnVlessArgo" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
           <div id="tabTitleVlessArgo" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">VLESS-Argo</div>
         </button>
-        <button class="preset-tab-btn" id="tabBtnTuicHy2" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
-          <div id="tabTitleTuicHy2" style="font-weight:600;font-size:12px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">TUIC / Hysteria2</div>
+        <button class="preset-tab-btn" id="tabBtnTuic" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
+          <div id="tabTitleTuic" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">TUIC</div>
+        </button>
+        <button class="preset-tab-btn" id="tabBtnHy2" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
+          <div id="tabTitleHy2" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">Hysteria2</div>
         </button>
         <button class="preset-tab-btn" id="tabBtnVlessCdnTls" style="padding:10px 6px;text-align:center;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;min-width:0;width:100%;box-sizing:border-box">
           <div id="tabTitleVlessCdnTls" style="font-weight:600;font-size:13px;color:var(--text);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap">vless-cdn-tls</div>
@@ -1391,15 +1394,19 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
         </div>
       </div>
 
-      <!-- 内容卡片 3: TUIC / Hysteria2 -->
-      <div id="tabContentTuicHy2" class="preset-tab-content" style="display:none">
+      <!-- 内容卡片 3: TUIC -->
+      <div id="tabContentTuic" class="preset-tab-content" style="display:none">
         <div style="background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:14px;font-size:12px;line-height:1.6">
-          <div style="font-weight:600;font-size:13px;color:var(--accent);margin-bottom:6px">TUIC / Hysteria2</div>
+          <div style="font-weight:600;font-size:13px;color:var(--accent);margin-bottom:6px">TUIC</div>
           <div style="color:var(--dim);margin-bottom:10px">
-            基于 QUIC 协议，同时创建 TUIC 与 Hysteria2 两个节点。
+            基于 QUIC (UDP) 协议的独立 TUIC v5 节点，与 Hysteria2 互不干扰。
           </div>
-          <div id="presetTuicHy2ExistAlert" style="display:none;background:rgba(210,153,34,0.15);border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:8px 12px;margin-bottom:10px;font-size:12px;line-height:1.5"></div>
+          <div id="presetTuicExistAlert" style="display:none;background:rgba(210,153,34,0.15);border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:8px 12px;margin-bottom:10px;font-size:12px;line-height:1.5"></div>
           <div style="display:flex;flex-direction:column;gap:10px">
+            <div>
+              <label style="display:block;font-weight:600;margin-bottom:4px">监听端口 (UDP，留空自动分配):</label>
+              <input id="presetTuicPort" type="number" min="1" max="65535" placeholder="留空自动分配随机高位端口" style="width:100%;box-sizing:border-box">
+            </div>
             <div>
               <label style="display:block;font-weight:600;margin-bottom:6px">证书配置:</label>
               <div style="display:flex;flex-direction:column;gap:8px">
@@ -1440,7 +1447,64 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
           </div>
         </div>
         <div style="display:flex;justify-content:flex-end">
-          <button id="createPresetTuicHy2Btn" class="primary" style="padding:8px 20px">创建节点</button>
+          <button id="createPresetTuicBtn" class="primary" style="padding:8px 20px">创建节点</button>
+        </div>
+      </div>
+
+      <!-- 内容卡片 4: Hysteria2 -->
+      <div id="tabContentHy2" class="preset-tab-content" style="display:none">
+        <div style="background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:14px;font-size:12px;line-height:1.6">
+          <div style="font-weight:600;font-size:13px;color:var(--accent);margin-bottom:6px">Hysteria2</div>
+          <div style="color:var(--dim);margin-bottom:10px">
+            基于 QUIC (UDP) 协议的独立 Hysteria2 节点，与 TUIC 互不干扰。
+          </div>
+          <div id="presetHy2ExistAlert" style="display:none;background:rgba(210,153,34,0.15);border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:8px 12px;margin-bottom:10px;font-size:12px;line-height:1.5"></div>
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div>
+              <label style="display:block;font-weight:600;margin-bottom:4px">监听端口 (UDP，留空自动分配):</label>
+              <input id="presetHy2Port" type="number" min="1" max="65535" placeholder="留空自动分配随机高位端口" style="width:100%;box-sizing:border-box">
+            </div>
+            <div>
+              <label style="display:block;font-weight:600;margin-bottom:6px">证书配置:</label>
+              <div style="display:flex;flex-direction:column;gap:8px">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="radio" name="hy2CertType" value="self_signed" checked>
+                  <span>自签证书 (客户端需开启跳过证书校验)</span>
+                </label>
+                <label id="hy2LocalCertRow" style="display:none;align-items:center;gap:6px;cursor:pointer">
+                  <input type="radio" name="hy2CertType" value="local_acme">
+                  <span>使用本地证书 (/home/acme/)</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="radio" name="hy2CertType" value="custom">
+                  <span>指定证书路径</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="hy2LocalCertSelectBox" style="display:none;margin-top:6px">
+              <label style="display:block;font-weight:600;margin-bottom:4px">选择本地证书:</label>
+              <select id="hy2LocalCertSelect" style="width:100%;box-sizing:border-box;background:var(--input-bg);color:var(--text);border:1px solid var(--line);padding:8px;border-radius:6px"></select>
+            </div>
+
+            <div id="hy2CustomCertBox" style="display:none;margin-top:6px;flex-direction:column;gap:8px">
+              <div>
+                <label style="display:block;font-weight:600;margin-bottom:4px">域名:</label>
+                <input id="hy2CustomDomain" type="text" placeholder="例如 example.com" style="width:100%;box-sizing:border-box">
+              </div>
+              <div>
+                <label style="display:block;font-weight:600;margin-bottom:4px">证书文件路径 (fullchain.pem):</label>
+                <input id="hy2CustomCertFile" type="text" placeholder="/etc/ssl/fullchain.pem" style="width:100%;box-sizing:border-box">
+              </div>
+              <div>
+                <label style="display:block;font-weight:600;margin-bottom:4px">私钥文件路径 (privkey.pem):</label>
+                <input id="hy2CustomKeyFile" type="text" placeholder="/etc/ssl/privkey.pem" style="width:100%;box-sizing:border-box">
+              </div>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button id="createPresetHy2Btn" class="primary" style="padding:8px 20px">创建节点</button>
         </div>
       </div>
 
@@ -2211,9 +2275,7 @@ document.addEventListener('click', async e => {
           } else {
             $('#serverCertSniBox').style.display = 'none';
             $('#serverCertSniInput').value = '';
-            $('#serverCertPairHint').textContent = detail.is_tuic_hy2
-              ? '💡 切换证书后将同步更新 TUIC 与 Hysteria2 节点的 TLS 证书与客户端配置'
-              : '💡 切换证书后将更新当前节点的服务端 TLS 证书配置';
+            $('#serverCertPairHint').textContent = '💡 切换证书后仅更新当前节点的服务端 TLS 证书与客户端配置';
           }
 
           function updateBadge() {
@@ -3965,11 +4027,15 @@ async function openAddNodePresetModal() {
 
     const certRow = $('#tuicLocalCertRow');
     const certSelect = $('#tuicLocalCertSelect');
+    const hy2CertRow = $('#hy2LocalCertRow');
+    const hy2CertSelect = $('#hy2LocalCertSelect');
     const cdnCertRow = $('#cdnTlsLocalCertRow');
     const cdnCertSelect = $('#cdnTlsLocalCertSelect');
     if (info.acme_certs && info.acme_certs.length > 0) {
       certRow.style.display = 'flex';
       certSelect.innerHTML = '';
+      if (hy2CertRow) hy2CertRow.style.display = 'flex';
+      if (hy2CertSelect) hy2CertSelect.innerHTML = '';
       if (cdnCertRow) cdnCertRow.style.display = 'flex';
       if (cdnCertSelect) cdnCertSelect.innerHTML = '';
       info.acme_certs.forEach(c => {
@@ -3979,6 +4045,12 @@ async function openAddNodePresetModal() {
         opt.value = val;
         opt.textContent = label;
         certSelect.appendChild(opt);
+        if (hy2CertSelect) {
+          const optHy2 = document.createElement('option');
+          optHy2.value = val;
+          optHy2.textContent = label;
+          hy2CertSelect.appendChild(optHy2);
+        }
         if (cdnCertSelect) {
           const opt2 = document.createElement('option');
           opt2.value = val;
@@ -3988,6 +4060,8 @@ async function openAddNodePresetModal() {
       });
     } else {
       certRow.style.display = 'none';
+      if (hy2CertRow) hy2CertRow.style.display = 'none';
+      if (hy2CertSelect) hy2CertSelect.innerHTML = '';
       if (cdnCertRow) cdnCertRow.style.display = 'none';
       if (cdnCertSelect) cdnCertSelect.innerHTML = '';
       const cdnChecked = document.querySelector('input[name="cdnTlsCertType"]:checked');
@@ -4047,17 +4121,17 @@ async function openAddNodePresetModal() {
       aBtn.style.cursor = 'pointer';
     }
 
-    // 3. TUIC & Hysteria2 判定
-    const tEx = curExistingNodes.tuic_hy2 && curExistingNodes.tuic_hy2.exists;
-    const tBtn = $('#createPresetTuicHy2Btn');
-    const tAlert = $('#presetTuicHy2ExistAlert');
-    const tTitle = $('#tabTitleTuicHy2');
+    // 3. TUIC 独立判定
+    const tEx = curExistingNodes.tuic && curExistingNodes.tuic.exists;
+    const tBtn = $('#createPresetTuicBtn');
+    const tAlert = $('#presetTuicExistAlert');
+    const tTitle = $('#tabTitleTuic');
     if (tTitle) {
-      tTitle.innerHTML = '<span style="font-size:12px">TUIC / Hysteria2</span>' + (tEx ? ' <span style="font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(210,153,34,0.2);color:var(--warn);font-weight:normal;white-space:nowrap">已存在</span>' : '');
+      tTitle.innerHTML = '<span>TUIC</span>' + (tEx ? ' <span style="font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(210,153,34,0.2);color:var(--warn);font-weight:normal;white-space:nowrap">已存在</span>' : '');
     }
     if (tEx) {
       tAlert.style.display = 'block';
-      tAlert.innerHTML = '⚠️ 已存在 TUIC / Hysteria2 节点 (' + esc(curExistingNodes.tuic_hy2.detail || '') + ')。如需重新创建，请先删除现有节点。';
+      tAlert.innerHTML = '⚠️ 已存在 TUIC 节点 (' + esc(curExistingNodes.tuic.detail || '') + ')。如需重新创建，请先删除现有节点。';
       tBtn.disabled = true;
       tBtn.textContent = '已存在该节点';
       tBtn.style.opacity = '0.6';
@@ -4068,6 +4142,29 @@ async function openAddNodePresetModal() {
       tBtn.textContent = '创建节点';
       tBtn.style.opacity = '1';
       tBtn.style.cursor = 'pointer';
+    }
+
+    // 4. Hysteria2 独立判定
+    const hEx = curExistingNodes.hysteria2 && curExistingNodes.hysteria2.exists;
+    const hBtn = $('#createPresetHy2Btn');
+    const hAlert = $('#presetHy2ExistAlert');
+    const hTitle = $('#tabTitleHy2');
+    if (hTitle) {
+      hTitle.innerHTML = '<span>Hysteria2</span>' + (hEx ? ' <span style="font-size:10px;padding:1px 4px;border-radius:4px;background:rgba(210,153,34,0.2);color:var(--warn);font-weight:normal;white-space:nowrap">已存在</span>' : '');
+    }
+    if (hEx) {
+      hAlert.style.display = 'block';
+      hAlert.innerHTML = '⚠️ 已存在 Hysteria2 节点 (' + esc(curExistingNodes.hysteria2.detail || '') + ')。如需重新创建，请先删除现有节点。';
+      hBtn.disabled = true;
+      hBtn.textContent = '已存在该节点';
+      hBtn.style.opacity = '0.6';
+      hBtn.style.cursor = 'not-allowed';
+    } else {
+      hAlert.style.display = 'none';
+      hBtn.disabled = false;
+      hBtn.textContent = '创建节点';
+      hBtn.style.opacity = '1';
+      hBtn.style.cursor = 'pointer';
     }
 
     // 4. vless-cdn-tls 判定（支持无限添加多个，不再禁用创建按钮）
@@ -4111,7 +4208,8 @@ function initAddNodePresetEvents() {
   const tabs = [
     { btn: $('#tabBtnVlessReality'), content: $('#tabContentVlessReality') },
     { btn: $('#tabBtnVlessArgo'), content: $('#tabContentVlessArgo') },
-    { btn: $('#tabBtnTuicHy2'), content: $('#tabContentTuicHy2') },
+    { btn: $('#tabBtnTuic'), content: $('#tabContentTuic') },
+    { btn: $('#tabBtnHy2'), content: $('#tabContentHy2') },
     { btn: $('#tabBtnVlessCdnTls'), content: $('#tabContentVlessCdnTls') }
   ];
 
@@ -4135,13 +4233,21 @@ function initAddNodePresetEvents() {
     poll();
   }
 
-  const radios = document.querySelectorAll('input[name="tuicCertType"]');
-  radios.forEach(r => {
+  document.querySelectorAll('input[name="tuicCertType"]').forEach(r => {
     r.onchange = () => {
       const checked = document.querySelector('input[name="tuicCertType"]:checked');
       const val = checked ? checked.value : 'self_signed';
       $('#tuicLocalCertSelectBox').style.display = (val === 'local_acme') ? 'block' : 'none';
       $('#tuicCustomCertBox').style.display = (val === 'custom') ? 'flex' : 'none';
+    };
+  });
+
+  document.querySelectorAll('input[name="hy2CertType"]').forEach(r => {
+    r.onchange = () => {
+      const checked = document.querySelector('input[name="hy2CertType"]:checked');
+      const val = checked ? checked.value : 'self_signed';
+      $('#hy2LocalCertSelectBox').style.display = (val === 'local_acme') ? 'block' : 'none';
+      $('#hy2CustomCertBox').style.display = (val === 'custom') ? 'flex' : 'none';
     };
   });
 
@@ -4242,26 +4348,38 @@ function initAddNodePresetEvents() {
     }
   };
 
-  // 3. 生成 TUIC & Hysteria2
-  $('#createPresetTuicHy2Btn').onclick = async () => {
-    if (curExistingNodes.tuic_hy2 && curExistingNodes.tuic_hy2.exists) {
-      toast('已存在 TUIC / Hysteria2 节点，如需重新创建请先删除旧节点。', true);
+  // 3. 独立生成 TUIC
+  async function submitQuicPreset(proto, label, btnId, portId, radioName, localSelId, domId, certId, keyId) {
+    if (curExistingNodes[proto] && curExistingNodes[proto].exists) {
+      toast('已存在 ' + label + ' 节点，如需重新创建请先删除旧节点。', true);
       return;
     }
 
-    const btn = $('#createPresetTuicHy2Btn');
+    const btn = $(btnId);
     const origText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '正在创建...';
 
-    const checked = document.querySelector('input[name="tuicCertType"]:checked');
+    const rawPort = ($(portId).value || '').trim();
+    let port = 0;
+    if (rawPort !== '') {
+      port = parseInt(rawPort, 10);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        toast('监听端口必须在 1-65535 之间', true);
+        btn.disabled = false;
+        btn.textContent = origText;
+        return;
+      }
+    }
+
+    const checked = document.querySelector('input[name="' + radioName + '"]:checked');
     const certType = checked ? checked.value : 'self_signed';
     let domain = 'apple.com';
     let certFile = '';
     let keyFile = '';
 
     if (certType === 'local_acme') {
-      const selVal = $('#tuicLocalCertSelect').value;
+      const selVal = $(localSelId).value;
       if (selVal) {
         try {
           const cObj = JSON.parse(selVal);
@@ -4271,9 +4389,9 @@ function initAddNodePresetEvents() {
         } catch(e) {}
       }
     } else if (certType === 'custom') {
-      domain = $('#tuicCustomDomain').value.trim();
-      certFile = $('#tuicCustomCertFile').value.trim();
-      keyFile = $('#tuicCustomKeyFile').value.trim();
+      domain = $(domId).value.trim();
+      certFile = $(certId).value.trim();
+      keyFile = $(keyId).value.trim();
       if (!domain || !certFile || !keyFile) {
         toast('请填写完整证书与私钥路径', true);
         btn.disabled = false;
@@ -4287,14 +4405,15 @@ function initAddNodePresetEvents() {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          preset: 'tuic_hy2',
+          preset: proto,
+          port: port,
           cert_type: certType,
           domain: domain,
           cert_file: certFile,
           key_file: keyFile
         })
       });
-      toast(res.message || '节点创建成功！');
+      toast(res.message || (label + ' 节点创建成功！'));
       closeModal('addNodePresetModal');
       poll();
     } catch(e) {
@@ -4303,7 +4422,17 @@ function initAddNodePresetEvents() {
       btn.disabled = false;
       btn.textContent = origText;
     }
-  };
+  }
+
+  $('#createPresetTuicBtn').onclick = () => submitQuicPreset(
+    'tuic', 'TUIC', '#createPresetTuicBtn', '#presetTuicPort',
+    'tuicCertType', '#tuicLocalCertSelect', '#tuicCustomDomain', '#tuicCustomCertFile', '#tuicCustomKeyFile'
+  );
+
+  $('#createPresetHy2Btn').onclick = () => submitQuicPreset(
+    'hysteria2', 'Hysteria2', '#createPresetHy2Btn', '#presetHy2Port',
+    'hy2CertType', '#hy2LocalCertSelect', '#hy2CustomDomain', '#hy2CustomCertFile', '#hy2CustomKeyFile'
+  );
 
   // 4. 生成 vless-cdn-tls（支持无限创建多个）
   $('#createPresetCdnTlsBtn').onclick = async () => {

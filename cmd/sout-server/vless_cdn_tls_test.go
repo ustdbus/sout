@@ -147,8 +147,11 @@ func TestDetectExistingPresets_VlessCdnTLS_NoCrossTalk(t *testing.T) {
 		if existing["vless_reality"].Exists {
 			t.Errorf("vless-cdn-tls 不应误判为 vless_reality: %+v", existing["vless_reality"])
 		}
-		if existing["tuic_hy2"].Exists {
-			t.Errorf("vless-cdn-tls 不应误判为 tuic_hy2: %+v", existing["tuic_hy2"])
+		if existing["tuic"].Exists {
+			t.Errorf("vless-cdn-tls 不应误判为 tuic: %+v", existing["tuic"])
+		}
+		if existing["hysteria2"].Exists {
+			t.Errorf("vless-cdn-tls 不应误判为 hysteria2: %+v", existing["hysteria2"])
 		}
 	})
 
@@ -228,8 +231,11 @@ func TestDetectExistingPresets_VlessCdnTLS_NoCrossTalk(t *testing.T) {
 		if existing["vless_cdn_tls"].Tag != "vless-cdn-tls-3333" || existing["vless_cdn_tls"].Port != 8443 {
 			t.Errorf("vless_cdn_tls 识别异常: %+v", existing["vless_cdn_tls"])
 		}
-		if existing["tuic_hy2"].Tag != "tuic-4444" || existing["tuic_hy2"].Port != 30001 {
-			t.Errorf("tuic_hy2 识别异常: %+v", existing["tuic_hy2"])
+		if existing["tuic"].Tag != "tuic-4444" || existing["tuic"].Port != 30001 {
+			t.Errorf("tuic 识别异常: %+v", existing["tuic"])
+		}
+		if existing["hysteria2"].Exists {
+			t.Errorf("仅有 tuic 时不应误判 hysteria2 存在: %+v", existing["hysteria2"])
 		}
 	})
 }
@@ -1012,7 +1018,7 @@ func TestVlessCdnTLS_UnlimitedCreation_And_OtherPresetsRestricted(t *testing.T) 
 	}
 
 	// 1. 其他三类基础预设仍然严格拦截重复创建
-	for _, preset := range []string{"vless_argo", "vless_reality", "tuic_hy2"} {
+	for _, preset := range []string{"vless_argo", "vless_reality", "tuic"} {
 		rec := postCreate(map[string]any{"preset": preset, "domain": "dup.example.test"})
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("基础预设 %s 已存在时应返回 400，实际: %d body=%s", preset, rec.Code, rec.Body.String())
@@ -1095,7 +1101,7 @@ func TestVlessCdnTLS_UnlimitedCreation_And_OtherPresetsRestricted(t *testing.T) 
 	if seenPorts[infoResp.CdnDefaultPort] {
 		t.Errorf("cdn_default_port (%d) 与已占用端口冲突: %v", infoResp.CdnDefaultPort, seenPorts)
 	}
-	if infoResp.ExistingNodes["vless_argo"].AllowMultiple || infoResp.ExistingNodes["vless_reality"].AllowMultiple || infoResp.ExistingNodes["tuic_hy2"].AllowMultiple {
+	if infoResp.ExistingNodes["vless_argo"].AllowMultiple || infoResp.ExistingNodes["vless_reality"].AllowMultiple || infoResp.ExistingNodes["tuic"].AllowMultiple || infoResp.ExistingNodes["hysteria2"].AllowMultiple {
 		t.Errorf("其他基础预设的 allow_multiple 必须为 false")
 	}
 

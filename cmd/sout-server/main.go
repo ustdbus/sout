@@ -1846,7 +1846,7 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 			return
 		}
 
-		// 若为 TUIC / Hysteria2 节点且指定了证书切换，照着现有生成逻辑成对更新 TUIC 与 Hy2 的 TLS
+		// 若为 TUIC / Hysteria2 节点且指定了证书切换，仅独立更新当前编辑节点的 TLS 证书
 		curDetail, _ := p.NodeDetail(req.ID)
 		if curDetail != nil && curDetail.IsTuicHy2 && req.CertDomain != "" {
 			certDomain := strings.TrimSpace(req.CertDomain)
@@ -1871,7 +1871,10 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 					keyFile = filepath.Join(acmeCertRootDir(workDir), certDomain, "privkey.pem")
 				}
 			}
-			_ = updateTuicHy2Cert(workDir, certDomain, certFile, keyFile, isInsecure)
+			if err := updateSingleQuicCert(workDir, req.ID, certDomain, certFile, keyFile, isInsecure); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新节点 TLS 证书失败: " + err.Error()})
+				return
+			}
 			req.TLSEnabled = true
 			req.SNI = certDomain
 		} else if curDetail != nil && curDetail.IsCdnTLS {

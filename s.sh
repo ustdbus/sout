@@ -2292,13 +2292,13 @@ METAEOF
       echo -e "  ${Y}[!] 证书申请未成功或 API Key 无效，基础服务不受影响，您可稍后在终端菜单重新申请并补齐节点。${N}"
     fi
   elif [[ -n "$domain" && -s "$cert_file" && -s "$key_file" ]]; then
-    local has_tuic_hy2=false
-    if [[ -f /etc/sing-box/config.json ]] && grep -q '"tuic"' /etc/sing-box/config.json 2>/dev/null; then
-      has_tuic_hy2=true
+    local has_quic_node=false
+    if [[ -f /etc/sing-box/config.json ]] && grep -qE '"(tuic|hysteria2)"' /etc/sing-box/config.json 2>/dev/null; then
+      has_quic_node=true
     elif [[ -f /usr/local/s-ui/db/s-ui.db ]]; then
-      has_tuic_hy2=true
+      has_quic_node=true
     fi
-    if [[ "$has_tuic_hy2" == "false" ]]; then
+    if [[ "$has_quic_node" == "false" ]]; then
       echo
       echo -e "  ${G}[✓] 本地已存在域名 [${domain}] 的完整证书，正在自动挂载 TUIC 与 Hysteria2 节点...${N}"
       create_tuic_hy2_nodes "$domain" "$cert_file" "$key_file" "false" "true"
@@ -2947,9 +2947,16 @@ apply_tuic_hy2_to_singbox() {
   local key_file="$3"
   local is_insecure="${4:-false}"
   local quiet="${5:-false}"   # true=首次安装流程，节点明细不刷屏
+  local target_proto="${6:-both}" # tuic | hysteria2 | both
+  [[ "$target_proto" == "hy2" ]] && target_proto="hysteria2"
+  [[ "$target_proto" != "tuic" && "$target_proto" != "hysteria2" ]] && target_proto="both"
+
+  local proto_title="TUIC / Hysteria2"
+  [[ "$target_proto" == "tuic" ]] && proto_title="TUIC"
+  [[ "$target_proto" == "hysteria2" ]] && proto_title="Hysteria2"
 
   echo
-  echo -e "  ${B}[+] 正在为 sing-box 原生内核配置 TUIC / Hysteria2 入站...${N}"
+  echo -e "  ${B}[+] 正在为 sing-box 原生内核配置 ${proto_title} 入站...${N}"
 
   local sb_conf="/etc/sing-box/config.json"
   if [[ ! -f "$sb_conf" ]]; then
@@ -2970,7 +2977,7 @@ apply_tuic_hy2_to_singbox() {
     echo -e "  ${Y}[i] 拥塞控制算法: 当前内核/环境未支持 BBR，自动平滑适配 ${cur_cc}${N}"
   fi
 
-  # 自动探测已有的 TUIC 与 Hysteria2 端口与凭据（若已存在则严格继承；不存在则自动分配随机高位端口，免除询问）
+  # 自动探测已有的 TUIC 与 Hysteria2 端口与凭据（若已存在则严格继承；不存在则自动分配随机高位端口）
   local exist_tuic_p exist_hy2_p exist_tuic_uuid exist_tuic_pwd exist_hy2_pwd
   if [[ -f "$sb_conf" ]]; then
     local probed_th
@@ -2982,29 +2989,33 @@ apply_tuic_hy2_to_singbox() {
     exist_hy2_pwd=$(echo "$probed_th" | cut -d'|' -f5)
   fi
 
-  local tuic_port="$exist_tuic_p"
-  [[ -z "$tuic_port" ]] && tuic_port=$(rand_local_port)
+  local tuic_port="0" hy2_port="0"
+  local tuic_uuid="" tuic_pass="" hy2_pass=""
 
-  local hy2_port="$exist_hy2_p"
-  [[ -z "$hy2_port" ]] && hy2_port=$(rand_local_port)
-  while [[ "$hy2_port" == "$tuic_port" ]]; do
-    hy2_port=$(rand_local_port)
-  done
+  if [[ "$target_proto" == "tuic" || "$target_proto" == "both" ]]; then
+    tuic_port="$exist_tuic_p"
+    [[ -z "$tuic_port" ]] && tuic_port=$(rand_local_port)
+    tuic_uuid="$exist_tuic_uuid"
+    [[ -z "$tuic_uuid" ]] && tuic_uuid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "a1b2c3d4-e5f6-7a8b-9c0d-ef1234567890")
+    tuic_pass="$exist_tuic_pwd"
+    [[ -z "$tuic_pass" ]] && tuic_pass=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)
+    echo -e "  [+] TUIC 监听端口: ${Y}${tuic_port}${N}"
+  fi
 
-  local tuic_uuid="$exist_tuic_uuid"
-  [[ -z "$tuic_uuid" ]] && tuic_uuid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "a1b2c3d4-e5f6-7a8b-9c0d-ef1234567890")
-
-  local tuic_pass="$exist_tuic_pwd"
-  [[ -z "$tuic_pass" ]] && tuic_pass=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)
-
-  local hy2_pass="$exist_hy2_pwd"
-  [[ -z "$hy2_pass" ]] && hy2_pass=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)
-
-  echo -e "  [+] TUIC 监听端口: ${Y}${tuic_port}${N} (自动分配随机高位端口)"
-  echo -e "  [+] Hysteria2 监听端口: ${Y}${hy2_port}${N} (自动分配随机高位端口)"
+  if [[ "$target_proto" == "hysteria2" || "$target_proto" == "both" ]]; then
+    hy2_port="$exist_hy2_p"
+    [[ -z "$hy2_port" ]] && hy2_port=$(rand_local_port)
+    while [[ "$hy2_port" == "$tuic_port" ]]; do
+      hy2_port=$(rand_local_port)
+    done
+    hy2_pass="$exist_hy2_pwd"
+    [[ -z "$hy2_pass" ]] && hy2_pass=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)
+    echo -e "  [+] Hysteria2 监听端口: ${Y}${hy2_port}${N}"
+  fi
 
   cp -f "$sb_conf" "${sb_conf}.bak"
   SB_CONF="$sb_conf" \
+  TARGET_PROTO="$target_proto" \
   CERT_DOM="$cert_domain" \
   CERT_FILE="$cert_file" \
   KEY_FILE="$key_file" \
@@ -3048,43 +3059,112 @@ apply_tuic_hy2_to_singbox() {
   local hy2_link="hysteria2://${hy2_pass}@${link_server}:${hy2_port}?sni=${cert_domain}&insecure=${insec_flag}#Hy2-${cert_domain}"
 
   mkdir -p "$WORK_DIR"
-  cat > "${WORK_DIR}/nodes_tuic_hy2.txt" <<NODEOF
+  local out_file="${WORK_DIR}/nodes_tuic_hy2.txt"
+  if [[ "$target_proto" == "tuic" ]]; then
+    out_file="${WORK_DIR}/nodes_tuic.txt"
+    cat > "$out_file" <<NODEOF
+TUIC 节点链接:
+${tuic_link}
+NODEOF
+  elif [[ "$target_proto" == "hysteria2" ]]; then
+    out_file="${WORK_DIR}/nodes_hy2.txt"
+    cat > "$out_file" <<NODEOF
+Hysteria2 节点链接:
+${hy2_link}
+NODEOF
+  else
+    cat > "$out_file" <<NODEOF
 TUIC 节点链接:
 ${tuic_link}
 
 Hysteria2 节点链接:
 ${hy2_link}
 NODEOF
-  chmod 600 "${WORK_DIR}/nodes_tuic_hy2.txt"
+  fi
+  chmod 600 "$out_file"
 
   echo
   if [[ "$quiet" == "true" ]]; then
-    echo -e "  ${G}[✓] TUIC 与 Hysteria2 高速节点已成功配置挂载${N}"
+    echo -e "  ${G}[✓] ${proto_title} 高速节点已成功配置挂载${N}"
   else
     echo -e "${G}================================================================${N}"
-    echo -e "${G}  🎉 TUIC / Hysteria2 节点已成功在 sing-box 原生内核中创建！${N}"
+    echo -e "${G}  🎉 ${proto_title} 节点已成功在 sing-box 原生内核中创建！${N}"
     echo -e "${G}================================================================${N}"
-    echo -e "  [TUIC 节点]"
-    echo -e "  端口:        ${tuic_port} (UDP)"
-    echo -e "  UUID:        ${tuic_uuid}"
-    echo -e "  密码:        ${tuic_pass}"
-    echo -e "  分享链接:    ${B}${tuic_link}${N}"
-    echo
-    echo -e "  [Hysteria2 节点]"
-    echo -e "  端口:        ${hy2_port} (UDP)"
-    echo -e "  密码:        ${hy2_pass}"
-    echo -e "  分享链接:    ${B}${hy2_link}${N}"
+    if [[ "$target_proto" == "tuic" || "$target_proto" == "both" ]]; then
+      echo -e "  [TUIC 节点]"
+      echo -e "  端口:        ${tuic_port} (UDP)"
+      echo -e "  UUID:        ${tuic_uuid}"
+      echo -e "  密码:        ${tuic_pass}"
+      echo -e "  分享链接:    ${B}${tuic_link}${N}"
+      [[ "$target_proto" == "both" ]] && echo
+    fi
+    if [[ "$target_proto" == "hysteria2" || "$target_proto" == "both" ]]; then
+      echo -e "  [Hysteria2 节点]"
+      echo -e "  端口:        ${hy2_port} (UDP)"
+      echo -e "  密码:        ${hy2_pass}"
+      echo -e "  分享链接:    ${B}${hy2_link}${N}"
+    fi
     echo -e "${G}================================================================${N}"
-    echo -e "  💡 节点链接已自动保存至: ${WORK_DIR}/nodes_tuic_hy2.txt"
+    echo -e "  💡 节点链接已自动保存至: ${out_file}"
   fi
   return 0
 }
 
 create_tuic_hy2_nodes() {
+  local target_proto=""
+  if [[ "${1:-}" == "--proto" ]]; then
+    target_proto="${2:-}"
+    shift 2 || true
+  fi
+
+  local in_domain="${1:-}"
+  local in_cert_file="${2:-}"
+  local in_key_file="${3:-}"
+  local in_insecure="${4:-false}"
+  local in_quiet="${5:-false}"   # true=首次安装流程，节点明细不刷屏
+  if [[ -z "$target_proto" && -n "${6:-}" ]]; then
+    target_proto="$6"
+  fi
+  [[ "$target_proto" == "hy2" ]] && target_proto="hysteria2"
+
   echo
   echo -e "${B}========================================${N}"
-  echo -e "${B}     创建 TUIC / Hysteria2 节点${N}"
+  if [[ "$target_proto" == "tuic" ]]; then
+    echo -e "${B}     创建 / 管理 TUIC 节点${N}"
+  elif [[ "$target_proto" == "hysteria2" ]]; then
+    echo -e "${B}     创建 / 管理 Hysteria2 节点${N}"
+  else
+    echo -e "${B}     创建 TUIC / Hysteria2 节点${N}"
+  fi
   echo -e "${B}========================================${N}"
+
+  # 若未显式指定协议：非交互传参默认 both；交互式菜单则先让用户独立选择协议（解绑 TUIC 与 Hysteria2）
+  if [[ -z "$target_proto" ]]; then
+    if [[ -n "$in_domain" ]]; then
+      target_proto="both"
+    else
+      echo -e "  请选择要创建或更新的独立节点协议："
+      echo -e "   1) 仅创建 / 更新 TUIC 节点"
+      echo -e "   2) 仅创建 / 更新 Hysteria2 节点"
+      echo -e "   3) 同时创建 / 更新 TUIC 与 Hysteria2 节点"
+      echo -e "   0) 返回上级菜单"
+      echo -e "${D}----------------------------------------${N}"
+      read -rp "  请选择 [0-3] (默认 1): " proto_opt || exit 0
+      proto_opt=$(echo "$proto_opt" | tr -d ' \r\n')
+      [[ -z "$proto_opt" ]] && proto_opt="1"
+      case "$proto_opt" in
+        1) target_proto="tuic" ;;
+        2) target_proto="hysteria2" ;;
+        3) target_proto="both" ;;
+        0) return 0 ;;
+        *) echo -e "  ${Y}无效选项，已取消。${N}"; return 1 ;;
+      esac
+    fi
+  fi
+
+  local proto_title="TUIC / Hysteria2"
+  [[ "$target_proto" == "tuic" ]] && proto_title="TUIC"
+  [[ "$target_proto" == "hysteria2" ]] && proto_title="Hysteria2"
 
   local cur_backend
   cur_backend=$(cat "${WORK_DIR}/panel_mode" 2>/dev/null || echo "")
@@ -3118,12 +3198,6 @@ create_tuic_hy2_nodes() {
     sui_api="http://127.0.0.1:${cur_port}${cur_path}apiv2"
   fi
 
-  local in_domain="${1:-}"
-  local in_cert_file="${2:-}"
-  local in_key_file="${3:-}"
-  local in_insecure="${4:-false}"
-  local in_quiet="${5:-false}"   # true=首次安装流程，节点明细不刷屏
-
   local cert_file="" key_file="" cert_domain="" is_insecure="false"
 
   if [[ -n "$in_domain" && -s "$in_cert_file" && -s "$in_key_file" ]]; then
@@ -3133,7 +3207,7 @@ create_tuic_hy2_nodes() {
     is_insecure="$in_insecure"
     echo -e "  ${G}[✓] 自动应用指定证书: ${B}${cert_domain}${N}"
   else
-    echo -e "  请选择用于 TUIC / Hysteria2 的 TLS 证书来源："
+    echo -e "  请选择用于 ${proto_title} 的 TLS 证书来源："
     echo -e "   1) 使用本地证书 (推荐 - 自动扫描 /home/acme/ 目录)"
     echo -e "   2) 使用自定义路径证书 (手动指定域名与公私钥路径)"
     echo -e "   3) 使用自签证书 (自动生成 10 年期自签证书，启用客户端允许不安全连接)"
@@ -3267,31 +3341,45 @@ create_tuic_hy2_nodes() {
   fi
 
   if [[ "$cur_backend" == "sing-box" ]]; then
-    apply_tuic_hy2_to_singbox "$cert_domain" "$cert_file" "$key_file" "$is_insecure" "$in_quiet"
+    apply_tuic_hy2_to_singbox "$cert_domain" "$cert_file" "$key_file" "$is_insecure" "$in_quiet" "$target_proto"
     return $?
   fi
 
-  # 查询当前是否已存在 TUIC / Hysteria2 节点
+  # 查询当前是否已存在 TUIC / Hysteria2 节点，按所选协议独立判定，不再强制捆绑补齐
   local existing_nodes
   existing_nodes=$(sout_tool sui-check-tuic-hy2 "$sui_api" "$sui_token" 2>/dev/null || true)
 
-  local action_mode="create_both"
+  local matched_nodes=()
   if [[ -n "$existing_nodes" ]]; then
-    IFS=';' read -ra node_list <<< "$existing_nodes"
-    local count_exist=${#node_list[@]}
+    IFS=';' read -ra all_node_list <<< "$existing_nodes"
+    for n_item in "${all_node_list[@]}"; do
+      IFS='|' read -r n_type _ _ _ <<< "$n_item"
+      if [[ "$target_proto" == "tuic" && "$n_type" == "TUIC" ]]; then
+        matched_nodes+=("$n_item")
+      elif [[ "$target_proto" == "hysteria2" && "$n_type" == "Hysteria2" ]]; then
+        matched_nodes+=("$n_item")
+      elif [[ "$target_proto" == "both" ]]; then
+        matched_nodes+=("$n_item")
+      fi
+    done
+  fi
 
-    if [[ "$count_exist" -ge 2 ]]; then
+  local action_mode="create_only"
+  [[ "$target_proto" == "both" ]] && action_mode="create_both"
+  local count_exist=${#matched_nodes[@]}
+
+  if [[ "$target_proto" != "both" ]]; then
+    if [[ "$count_exist" -ge 1 ]]; then
+      local exist_type exist_tag exist_port exist_tid
+      IFS='|' read -r exist_type exist_tag exist_port exist_tid <<< "${matched_nodes[0]}"
       echo
-      echo -e "  ${Y}⚠️  检测到已存在完整的 TUIC 与 Hysteria2 节点：${N}"
-      for n_item in "${node_list[@]}"; do
-        IFS='|' read -r n_type n_tag n_port n_tid <<< "$n_item"
-        echo -e "    • ${n_type} 节点: Tag=${n_tag} 端口=${n_port} 当前TLS_ID=${n_tid}"
-      done
+      echo -e "  ${Y}⚠️  检测到已存在 ${exist_type} 节点：${N}"
+      echo -e "    • ${exist_type} 节点: Tag=${exist_tag} 端口=${exist_port} 当前TLS_ID=${exist_tid}"
       echo
       if [[ -n "$in_domain" ]]; then
         action_mode="change_existing_only"
       else
-        read -rp "  是否仅仅变更现有节点的证书(TLS)？[y/N]: " do_chg || exit 0
+        read -rp "  是否仅变更现有 [${exist_type}] 节点的证书(TLS)？[y/N]: " do_chg || exit 0
         do_chg=$(echo "$do_chg" | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')
         if [[ "$do_chg" != "y" && "$do_chg" != "yes" ]]; then
           echo -e "  ${D}已取消操作，未对现有节点进行修改。${N}"
@@ -3299,41 +3387,58 @@ create_tuic_hy2_nodes() {
         fi
         action_mode="change_existing_only"
       fi
-
-    elif [[ "$count_exist" -eq 1 ]]; then
-      local exist_type exist_tag exist_port exist_tid missing_type
-      IFS='|' read -r exist_type exist_tag exist_port exist_tid <<< "${node_list[0]}"
-      if [[ "$exist_type" == "TUIC" ]]; then
-        missing_type="Hysteria2"
-      else
-        missing_type="TUIC"
+    fi
+  elif [[ "$count_exist" -ge 2 ]]; then
+    echo
+    echo -e "  ${Y}⚠️  检测到已存在完整的 TUIC 与 Hysteria2 节点：${N}"
+    for n_item in "${matched_nodes[@]}"; do
+      IFS='|' read -r n_type n_tag n_port n_tid <<< "$n_item"
+      echo -e "    • ${n_type} 节点: Tag=${n_tag} 端口=${n_port} 当前TLS_ID=${n_tid}"
+    done
+    echo
+    if [[ -n "$in_domain" ]]; then
+      action_mode="change_existing_only"
+    else
+      read -rp "  是否仅仅变更现有节点的证书(TLS)？[y/N]: " do_chg || exit 0
+      do_chg=$(echo "$do_chg" | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')
+      if [[ "$do_chg" != "y" && "$do_chg" != "yes" ]]; then
+        echo -e "  ${D}已取消操作，未对现有节点进行修改。${N}"
+        return 0
       fi
+      action_mode="change_existing_only"
+    fi
+  elif [[ "$count_exist" -eq 1 ]]; then
+    local exist_type exist_tag exist_port exist_tid missing_type
+    IFS='|' read -r exist_type exist_tag exist_port exist_tid <<< "${matched_nodes[0]}"
+    if [[ "$exist_type" == "TUIC" ]]; then
+      missing_type="Hysteria2"
+    else
+      missing_type="TUIC"
+    fi
 
-      echo
-      echo -e "  ${Y}⚠️  检测到当前仅存在单节点：${N}"
-      echo -e "    • 已有节点: ${G}${exist_type}${N} (Tag=${exist_tag} 端口=${exist_port} 当前TLS_ID=${exist_tid})"
-      echo -e "    • 缺失节点: ${R}${missing_type}${N}"
-      echo
-      if [[ -n "$in_domain" ]]; then
+    echo
+    echo -e "  ${Y}⚠️  检测到当前已有 ${exist_type} 节点，尚未创建 ${missing_type} 节点：${N}"
+    echo -e "    • 已有节点: ${G}${exist_type}${N} (Tag=${exist_tag} 端口=${exist_port} 当前TLS_ID=${exist_tid})"
+    echo
+    if [[ -n "$in_domain" ]]; then
+      action_mode="change_and_fill"
+    else
+      echo -e "  请选择处理方式："
+      echo -e "   1) 更新现有 [${exist_type}] 证书，并同时创建 [${missing_type}] 节点"
+      echo -e "   2) 仅更新现有 [${exist_type}] 节点证书，不创建 [${missing_type}]"
+      echo -e "   0) 取消退出"
+      echo -e "${D}----------------------------------------${N}"
+      read -rp "  请选择 [0-2] (默认 1): " single_choice || exit 0
+      single_choice=$(echo "$single_choice" | tr -d ' \r\n')
+      [[ -z "$single_choice" ]] && single_choice="1"
+
+      if [[ "$single_choice" == "1" ]]; then
         action_mode="change_and_fill"
+      elif [[ "$single_choice" == "2" ]]; then
+        action_mode="change_existing_only"
       else
-        echo -e "  请选择处理方式："
-        echo -e "   1) 变更现有 [${exist_type}] 证书，并自动补齐创建缺失的 [${missing_type}] 节点 (推荐)"
-        echo -e "   2) 仅变更现有 [${exist_type}] 节点的证书，不补齐缺失节点"
-        echo -e "   0) 取消退出"
-        echo -e "${D}----------------------------------------${N}"
-        read -rp "  请选择 [0-2] (默认 1): " single_choice || exit 0
-        single_choice=$(echo "$single_choice" | tr -d ' \r\n')
-        [[ -z "$single_choice" ]] && single_choice="1"
-
-        if [[ "$single_choice" == "1" ]]; then
-          action_mode="change_and_fill"
-        elif [[ "$single_choice" == "2" ]]; then
-          action_mode="change_existing_only"
-        else
-          echo -e "  ${D}已取消操作，未对现有节点进行修改。${N}"
-          return 0
-        fi
+        echo -e "  ${D}已取消操作，未对现有节点进行修改。${N}"
+        return 0
       fi
     fi
   fi
@@ -3346,13 +3451,21 @@ create_tuic_hy2_nodes() {
   public_ip=$(public_ip || true)
   [[ -z "$public_ip" ]] && public_ip="$cert_domain"
 
-  local tuic_p hy2_p
-  tuic_p=$(rand_local_port)
-  hy2_p=$(rand_local_port)
+  local tuic_p="0" hy2_p="0"
+  if [[ "$target_proto" == "tuic" || "$target_proto" == "both" ]]; then
+    tuic_p=$(rand_local_port)
+  fi
+  if [[ "$target_proto" == "hysteria2" || "$target_proto" == "both" ]]; then
+    hy2_p=$(rand_local_port)
+    while [[ "$hy2_p" == "$tuic_p" ]]; do
+      hy2_p=$(rand_local_port)
+    done
+  fi
 
   # 纯原生 REST API 执行 TLS 注册与节点创建/变更
   SUI_API="$sui_api" \
   SUI_TOKEN="$sui_token" \
+  TARGET_PROTO="$target_proto" \
   CERT_DOMAIN="$cert_domain" \
   CERT_FILE="$cert_file" \
   KEY_FILE="$key_file" \
@@ -3657,7 +3770,15 @@ case "${1:-}" in
     shift
     init_direct_reality_node "$@"
     ;;
-  tuic|hy2|create_node|create_nodes)
+  tuic)
+    shift
+    create_tuic_hy2_nodes --proto tuic "$@"
+    ;;
+  hy2|hysteria2)
+    shift
+    create_tuic_hy2_nodes --proto hysteria2 "$@"
+    ;;
+  create_node|create_nodes)
     shift
     create_tuic_hy2_nodes "$@"
     ;;

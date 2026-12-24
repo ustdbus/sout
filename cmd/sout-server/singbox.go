@@ -3083,6 +3083,7 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 	}
 	isRealityInbound := strings.Contains(tagLower, "reality")
 	serverCertTLS := false
+	serverCertSelfSigned := false
 	if tlsMap, ok := ibMap["tls"].(map[string]any); ok && tlsMap != nil {
 		if rMap, ok := tlsMap["reality"].(map[string]any); ok && rMap != nil {
 			if rEn, _ := rMap["enabled"].(bool); rEn {
@@ -3091,6 +3092,7 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 		}
 		if cp, _ := tlsMap["certificate_path"].(string); cp != "" {
 			serverCertTLS = true
+			serverCertSelfSigned = isSelfSignedCertPath(cp)
 		}
 	}
 	isCdnTLS := !isRealityInbound && protoLower == "vless" && (strings.Contains(tagLower, "cdn") || (isWSInbound && serverCertTLS))
@@ -3156,10 +3158,14 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 			if targetSNI == "" && net.ParseIP(a.Server) == nil && !strings.Contains(a.Server, ":") {
 				targetSNI = a.Server
 			}
+			insecureVal := false
+			if (protoLower == "tuic" || protoLower == "hysteria2" || protoLower == "hy2") && serverCertSelfSigned {
+				insecureVal = true
+			}
 			tlsObj := map[string]any{
 				"enabled":     true,
 				"server_name": targetSNI,
-				"insecure":    false,
+				"insecure":    insecureVal,
 				"utls": map[string]any{
 					"enabled":     true,
 					"fingerprint": "chrome",
