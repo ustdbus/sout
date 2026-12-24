@@ -730,10 +730,14 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
           <span style="background:var(--panel);padding:0 12px;position:relative;z-index:1">服务端</span>
           <div style="position:absolute;top:50%;left:0;right:0;height:1px;background:var(--line)"></div>
         </div>
-        <div style="display:flex;align-items:center;justify-content:flex-end;margin-bottom:6px">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text);user-select:none" title="适用于隧道内网反代节点：由系统内核自动分配本机回环临时端口 (127.0.0.1:0)，不占用固定端口额度">
+            <input type="checkbox" id="nodeDynamicLoopbackToggle" style="width:14px;height:14px;accent-color:var(--accent);cursor:pointer">
+            <span>动态回环端口 <span style="color:var(--dim);font-size:11px">(127.0.0.1:0，内网反代专用)</span></span>
+          </label>
           <span style="font-size:12px;color:var(--dim);font-weight:500">监听</span>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div id="nodeFixedListenGrid" style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div class="card-input-box" id="nodeListenAddrBox" style="position:relative;background:var(--input-bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px;cursor:pointer;user-select:none;transition:border-color .15s">
             <span style="display:block;color:var(--dim);font-size:11px;margin-bottom:4px">地址</span>
             <div style="display:flex;align-items:center;justify-content:space-between">
@@ -756,6 +760,12 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
           <div class="card-input-box" style="background:var(--input-bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px;transition:border-color .15s">
             <span style="display:block;color:var(--dim);font-size:11px;margin-bottom:4px">端口</span>
             <input type="text" id="nodeListenPort" inputmode="numeric" style="border:none;background:transparent;padding:0;font-weight:600;font-size:13px;width:100%" placeholder="26060">
+          </div>
+        </div>
+        <div id="nodeDynamicLoopbackCard" style="display:none;background:var(--input-bg);border:1px solid var(--line);border-radius:6px;padding:10px 12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span style="font-size:12px;color:var(--text);font-weight:600">127.0.0.1:0 <span style="color:var(--accent);font-weight:500" id="nodeDynamicRuntimePortText">（内核自动分配）</span></span>
+            <span style="font-size:11px;color:var(--dim)">仅用于内网隧道回源，不与固定端口冲突</span>
           </div>
         </div>
       </div>
@@ -2030,6 +2040,29 @@ async function poll(){
 
 let editNodeTargetID = 0;
 let editNodeIsCdnTls = false;
+let editNodeRuntimePort = 0;
+
+function applyDynamicLoopbackUI(enabled, runtimePort){
+  const isDyn = !!enabled;
+  const toggle = $('#nodeDynamicLoopbackToggle');
+  if(toggle) toggle.checked = isDyn;
+  const fixedGrid = $('#nodeFixedListenGrid');
+  const dynCard = $('#nodeDynamicLoopbackCard');
+  if(fixedGrid) fixedGrid.style.display = isDyn ? 'none' : 'grid';
+  if(dynCard) dynCard.style.display = isDyn ? 'block' : 'none';
+  const rp = (typeof runtimePort === 'number' && runtimePort > 0) ? runtimePort : editNodeRuntimePort;
+  const rpText = $('#nodeDynamicRuntimePortText');
+  if(rpText){
+    rpText.textContent = rp > 0 ? ('（当前动态端口 :' + rp + '）') : '（内核自动分配）';
+  }
+  if(isDyn){
+    setListenAddr('127.0.0.1');
+  }
+}
+
+$('#nodeDynamicLoopbackToggle').onchange = e => {
+  applyDynamicLoopbackUI(e.target.checked);
+};
 
 function setListenAddr(val){
   const realVal = (val === '127.0.0.1') ? '127.0.0.1' : '::';
@@ -2073,6 +2106,7 @@ document.addEventListener('click', async e => {
     const name = editBtn.dataset.nodeName || '';
     editNodeTargetID = id;
     editNodeIsCdnTls = false;
+    editNodeRuntimePort = 0;
     $('#editNodeTitle').textContent = '修改节点 - ' + name;
     $('#nodeClientAddrsText').value = '';
     $('#clientTlsToggle').checked = false;
@@ -2087,6 +2121,7 @@ document.addEventListener('click', async e => {
     $('#serverCertSniBox').style.display = 'none';
     $('#serverCertSniInput').value = '';
     setListenAddr('::');
+    applyDynamicLoopbackUI(false, 0);
     openModal('editNodeModal');
 
     try {
@@ -2094,6 +2129,9 @@ document.addEventListener('click', async e => {
       if(detail){
         setListenAddr(detail.listen);
         $('#nodeListenPort').value = detail.listen_port || '';
+        editNodeRuntimePort = detail.runtime_port || 0;
+        const isDynLoopback = !!(detail.dynamic_loopback || (detail.listen === '127.0.0.1' && !detail.listen_port));
+        applyDynamicLoopbackUI(isDynLoopback, editNodeRuntimePort);
         
         const protoUpper = (detail.protocol || '').toUpperCase();
         const tagLower = (detail.name || '').toLowerCase();
@@ -2528,14 +2566,22 @@ $('#confirmChooseExitBtn').onclick = async e => {
 $('#saveEditNodeBtn').onclick = async () => {
   if(!editNodeTargetID) return;
   const rawText = $('#nodeClientAddrsText').value.trim();
-  const listenAddr = $('#nodeListenAddr').value;
+  const isDynamicLoopback = !!($('#nodeDynamicLoopbackToggle') && $('#nodeDynamicLoopbackToggle').checked);
+  const listenAddr = isDynamicLoopback ? '127.0.0.1' : $('#nodeListenAddr').value;
   const listenPortStr = $('#nodeListenPort').value.trim();
 
-  const listenPort = parseInt(listenPortStr, 10);
-  if(!listenPort || listenPort < 1 || listenPort > 65535){
-    toast('请输入有效的新服务端监听端口 (1-65535)', true);
-    return;
+  let listenPort = 0;
+  if(!isDynamicLoopback){
+    listenPort = parseInt(listenPortStr, 10);
+    if(!listenPort || listenPort < 1 || listenPort > 65535){
+      toast('请输入有效的新服务端监听端口 (1-65535)', true);
+      return;
+    }
   }
+
+  const defaultClientPort = isDynamicLoopback
+    ? ($('#clientTlsToggle').checked ? 443 : 80)
+    : listenPort;
 
   const rawLines = rawText ? rawText.split('\n').map(l => l.trim()).filter(Boolean) : [];
   const parsedAddrs = [];
@@ -2551,7 +2597,7 @@ $('#saveEditNodeBtn').onclick = async () => {
     }
 
     let server = hostPort;
-    let port = listenPort;
+    let port = defaultClientPort;
 
     if(hostPort.startsWith('[') && hostPort.includes(']')){
       const endBracket = hostPort.indexOf(']');
@@ -2564,12 +2610,14 @@ $('#saveEditNodeBtn').onclick = async () => {
       }
     } else if(hostPort.includes(':') && hostPort.split(':').length > 2){
       let clean = hostPort;
-      const portSuffix = ':' + listenPort;
-      while(clean.endsWith(portSuffix) && clean.split(':').length > 2){
-        clean = clean.slice(0, -portSuffix.length).trim();
+      if(defaultClientPort > 0){
+        const portSuffix = ':' + defaultClientPort;
+        while(clean.endsWith(portSuffix) && clean.split(':').length > 2){
+          clean = clean.slice(0, -portSuffix.length).trim();
+        }
       }
       server = clean;
-      port = listenPort;
+      port = defaultClientPort;
     } else {
       const colonIdx = hostPort.lastIndexOf(':');
       if(colonIdx !== -1 && colonIdx === hostPort.indexOf(':')){
@@ -2640,6 +2688,7 @@ $('#saveEditNodeBtn').onclick = async () => {
         id: editNodeTargetID,
         listen: listenAddr,
         listen_port: listenPort,
+        dynamic_loopback: isDynamicLoopback,
         tls_enabled: tlsEnabled,
         sni: sni,
         cert_domain: certDomain,

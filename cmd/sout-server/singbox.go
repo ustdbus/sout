@@ -3007,13 +3007,23 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 		certDom = sni
 	}
 
+	dynamicLoopback := (port == 0 && (listen == "127.0.0.1" || listen == "::1"))
+	runtimePort := 0
+	if port <= 0 {
+		if eng := getEmbeddedEngine(); eng != nil {
+			runtimePort = eng.GetBoundPort(tag)
+		}
+	}
+
 	return &NodeDetailInfo{
-		ID:             id,
-		Name:           tag,
-		Protocol:       proto,
-		Listen:         listen,
-		ListenPort:     port,
-		TLSEnabled:     tlsEnabled,
+		ID:              id,
+		Name:            tag,
+		Protocol:        proto,
+		Listen:          listen,
+		ListenPort:      port,
+		DynamicLoopback: dynamicLoopback,
+		RuntimePort:     runtimePort,
+		TLSEnabled:      tlsEnabled,
 		SNI:            sni,
 		ServerHasTLS:   serverHasTLS,
 		IsTuicHy2:      isTuicHy2,
@@ -3055,8 +3065,10 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 	if listen != "" {
 		ibMap["listen"] = listen
 	}
-	if listenPort > 0 {
-		ibMap["listen_port"] = listenPort
+	if listen == "127.0.0.1" && listenPort == 0 {
+		ibMap["listen_port"] = float64(0)
+	} else if listenPort > 0 {
+		ibMap["listen_port"] = float64(listenPort)
 	}
 
 	sni = strings.TrimSpace(sni)
@@ -3124,9 +3136,17 @@ func (sb *SingBox) UpdateNodeConfig(id int, listen string, listenPort int, addrs
 	rawAddrsMap := sb.loadRawInboundAddrs()
 	var newRawItems []map[string]any
 	for _, a := range addrs {
+		sp := a.ServerPort
+		if sp <= 0 {
+			if tlsEnabled || listenPort <= 0 {
+				sp = 443
+			} else {
+				sp = listenPort
+			}
+		}
 		item := map[string]any{
 			"server":      a.Server,
-			"server_port": a.ServerPort,
+			"server_port": sp,
 		}
 		if a.Remark != "" {
 			item["remark"] = a.Remark

@@ -1805,16 +1805,17 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 			return
 		}
 		var req struct {
-			ID         int            `json:"id"`
-			Listen     string         `json:"listen"`
-			ListenPort int            `json:"listen_port"`
-			TLSEnabled bool           `json:"tls_enabled"`
-			SNI        string         `json:"sni"`
-			CertDomain string         `json:"cert_domain,omitempty"`
-			CertFile   string         `json:"cert_file,omitempty"`
-			KeyFile    string         `json:"key_file,omitempty"`
-			CertType   string         `json:"cert_type,omitempty"`
-			Addrs      []NodeAddrItem `json:"addrs"`
+			ID              int            `json:"id"`
+			Listen          string         `json:"listen"`
+			ListenPort      int            `json:"listen_port"`
+			DynamicLoopback bool           `json:"dynamic_loopback"`
+			TLSEnabled      bool           `json:"tls_enabled"`
+			SNI             string         `json:"sni"`
+			CertDomain      string         `json:"cert_domain,omitempty"`
+			CertFile        string         `json:"cert_file,omitempty"`
+			KeyFile         string         `json:"key_file,omitempty"`
+			CertType        string         `json:"cert_type,omitempty"`
+			Addrs           []NodeAddrItem `json:"addrs"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体 JSON 解析失败: " + err.Error()})
@@ -1824,13 +1825,19 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少或无效的 id"})
 			return
 		}
-		if req.Listen != "::" && req.Listen != "127.0.0.1" && req.Listen != "0.0.0.0" && req.Listen != "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "监听地址仅支持 :: 或 127.0.0.1"})
-			return
-		}
-		if req.ListenPort <= 0 || req.ListenPort > 65535 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "监听端口必须在 1-65535 之间"})
-			return
+		// 动态回环端口独立分支：锁定 127.0.0.1:0，不走固定端口 (1-65535) 校验
+		if req.DynamicLoopback {
+			req.Listen = "127.0.0.1"
+			req.ListenPort = 0
+		} else {
+			if req.Listen != "::" && req.Listen != "127.0.0.1" && req.Listen != "0.0.0.0" && req.Listen != "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "监听地址仅支持 :: 或 127.0.0.1"})
+				return
+			}
+			if req.ListenPort <= 0 || req.ListenPort > 65535 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "监听端口必须在 1-65535 之间"})
+				return
+			}
 		}
 
 		p, err := openPanel()

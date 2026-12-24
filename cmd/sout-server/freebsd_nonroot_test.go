@@ -632,3 +632,54 @@ func TestSingleStackNetworkModeLocksTunnelSlotsAndEdgeIPVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestDynamicLoopbackNodeEditPreferredDomainWithoutFixedPort(t *testing.T) {
+	dir := t.TempDir()
+	sbPath := filepath.Join(dir, "singbox_config.json")
+	cfg := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-argo-dyn",
+				"listen":      "127.0.0.1",
+				"listen_port": 0,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555"}},
+				"transport": map[string]any{
+					"type":                   "ws",
+					"path":                   "/wsargo",
+					"headers":                map[string]any{"Host": "tunnel.example.com"},
+					"early_data_header_name": "Sec-WebSocket-Protocol",
+					"max_early_data":         2560,
+				},
+			},
+		},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+		"route":     map[string]any{"final": "direct"},
+	}
+	blob, _ := json.MarshalIndent(cfg, "", "  ")
+	if err := os.WriteFile(sbPath, blob, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := &SingBox{workDir: dir, configPath: sbPath}
+	detail, err := sb.NodeDetail(1000)
+	if err != nil {
+		t.Fatalf("NodeDetail failed: %v", err)
+	}
+	if !detail.DynamicLoopback || detail.Listen != "127.0.0.1" || detail.ListenPort != 0 {
+		t.Fatalf("expected dynamic_loopback=true with 127.0.0.1:0, got %+v", detail)
+	}
+
+	// 动态回环模式更新优选域名，不触碰固定端口
+	err = sb.UpdateNodeConfig(1000, "127.0.0.1", 0, []NodeAddrItem{
+		{Server: "cdn-opt.example.com", ServerPort: 443},
+	}, true, "tunnel.example.com", nil)
+	if err != nil {
+		t.Fatalf("UpdateNodeConfig failed: %v", err)
+	}
+
+	links := sb.InboundBranchLinks(1000, 0, "vless-argo-dyn", "1.2.3.4")
+	if len(links) != 1 || !strings.Contains(links[0], "@cdn-opt.example.com:443?") || !strings.Contains(links[0], "sni=tunnel.example.com") {
+		t.Fatalf("unexpected updated argo link: %v", links)
+	}
+}

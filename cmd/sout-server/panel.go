@@ -178,12 +178,14 @@ func sanitizeTag(name string) string {
 
 
 type NodeDetailInfo struct {
-	ID             int            `json:"id"`
-	Name           string         `json:"name"`
-	Protocol       string         `json:"protocol"`
-	Listen         string         `json:"listen"`
-	ListenPort     int            `json:"listen_port"`
-	TLSEnabled     bool           `json:"tls_enabled"`
+	ID              int            `json:"id"`
+	Name            string         `json:"name"`
+	Protocol        string         `json:"protocol"`
+	Listen          string         `json:"listen"`
+	ListenPort      int            `json:"listen_port"`
+	DynamicLoopback bool           `json:"dynamic_loopback,omitempty"`
+	RuntimePort     int            `json:"runtime_port,omitempty"`
+	TLSEnabled      bool           `json:"tls_enabled"`
 	SNI            string         `json:"sni"`
 	ServerHasTLS   bool           `json:"server_has_tls"`
 	IsTuicHy2      bool           `json:"is_tuic_hy2"`
