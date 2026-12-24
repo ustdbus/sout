@@ -334,6 +334,29 @@ seed_configs() {
   # 默认使用内嵌 sing-box 单核模式，最省内存和进程数
   printf 'sing-box' > "${WORK_DIR}/panel_mode"
 
+  # 探测公网 IPv4/IPv6 网络栈并落盘 network_mode（与 Linux install.sh 保持一致）
+  if command -v curl >/dev/null 2>&1; then
+    _v4=$(curl -s4m 3 https://api.ipify.org 2>/dev/null || curl -s4m 3 https://checkip.amazonaws.com 2>/dev/null || true)
+    _v6=$(curl -s6m 3 https://api64.ipify.org 2>/dev/null || curl -s6m 3 https://ipv6.icanhazip.com 2>/dev/null || true)
+    _v4=$(printf '%s' "$_v4" | tr -d ' \r\n')
+    _v6=$(printf '%s' "$_v6" | tr -d ' \r\n')
+    case "$_v6" in *:*) ;; *) _v6="" ;; esac
+    if [ -n "$_v4" ] && [ -n "$_v6" ]; then
+      printf 'dual_stack\n' > "${WORK_DIR}/network_mode"
+      printf '%s\n' "$_v4" > "${WORK_DIR}/host_ip"
+      printf '%s\n' "$_v4" > "${WORK_DIR}/host_ipv4"
+      printf '%s\n' "$_v6" > "${WORK_DIR}/host_ipv6"
+    elif [ -z "$_v4" ] && [ -n "$_v6" ]; then
+      printf 'ipv6_only\n' > "${WORK_DIR}/network_mode"
+      printf '%s\n' "$_v6" > "${WORK_DIR}/host_ip"
+      printf '%s\n' "$_v6" > "${WORK_DIR}/host_ipv6"
+    elif [ -n "$_v4" ]; then
+      printf 'ipv4_only\n' > "${WORK_DIR}/network_mode"
+      printf '%s\n' "$_v4" > "${WORK_DIR}/host_ip"
+      printf '%s\n' "$_v4" > "${WORK_DIR}/host_ipv4"
+    fi
+  fi
+
   # 写入运行环境配置（sout.sh 启动时读取）
   cat > "${WORK_DIR}/sout.env" <<EOF
 WORK_DIR="${WORK_DIR}"

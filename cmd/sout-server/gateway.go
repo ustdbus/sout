@@ -242,7 +242,7 @@ func ReloadGateway(workDir string) {
 			meta.SoutPort = wp
 		}
 	}
-	meta.TunnelSlots = ensureDefaultTunnelSlots(meta.TunnelSlots, meta.Protocol)
+	meta.TunnelSlots = ensureDefaultTunnelSlotsForDir(workDir, meta.TunnelSlots, meta.Protocol)
 	syncCloudflaredSlotDefaults(meta.TunnelSlots, meta.PrimarySlot)
 
 	globalGateway.meta = &meta
@@ -359,7 +359,8 @@ func ensureGatewayTunnelLocked(meta *GatewayMeta, workDir string, actualPort int
 			_ = globalGateway.quickTunnel.Close()
 			globalGateway.quickTunnel = nil
 		}
-		qt, err := startEmbeddedQuickTunnel(originURL, meta.Protocol, func(host string) {
+		edgeIPVer := hostTunnelEdgeIPVersion(workDir)
+		qt, err := startEmbeddedQuickTunnel(originURL, meta.Protocol, edgeIPVer, func(host string) {
 			onQuickTunnelHostnameAssigned(workDir, host)
 		})
 		if err != nil {
@@ -430,6 +431,10 @@ func ensureEmbeddedNamedTunnelInbound(workDir, token, protocol string) {
 	if cfCfg == nil {
 		return
 	}
+	hostEdgeIP := hostTunnelEdgeIPVersion(workDir)
+	if hostEdgeIP == 4 || hostEdgeIP == 6 {
+		cfCfg["edge_ip_version"] = hostEdgeIP
+	}
 	wantProto, _ := cfCfg["protocol"].(string)
 
 	sb, err := DetectSingBox(workDir)
@@ -453,8 +458,10 @@ func ensureEmbeddedNamedTunnelInbound(workDir, token, protocol string) {
 				found = true
 				curTok, _ := m["token"].(string)
 				curProto, _ := m["protocol"].(string)
-				if strings.TrimSpace(curTok) != token || strings.TrimSpace(curProto) != wantProto {
-					if eiv, hasEiv := m["edge_ip_version"]; hasEiv {
+				curEdgeIP := int(getFloat(m["edge_ip_version"]))
+				needEdgeSync := (hostEdgeIP == 4 || hostEdgeIP == 6) && curEdgeIP == 0
+				if strings.TrimSpace(curTok) != token || strings.TrimSpace(curProto) != wantProto || needEdgeSync {
+					if eiv, hasEiv := m["edge_ip_version"]; hasEiv && int(getFloat(eiv)) > 0 {
 						cfCfg["edge_ip_version"] = eiv
 					}
 					inbounds[i] = cfCfg
@@ -854,7 +861,7 @@ func GetGatewayStatus(workDir string) map[string]any {
 		if loadedMeta != nil {
 			savedSlots = loadedMeta.TunnelSlots
 		}
-		slots := buildTunnelSlotsStatus(savedSlots, -1, globalProto, cfRunning)
+		slots := buildTunnelSlotsStatusForDir(workDir, savedSlots, -1, globalProto, cfRunning)
 		for i := range slots {
 			slots[i].IsPrimary = false
 			if ipv6Only && slots[i].CfgIPVersion == 0 {
@@ -880,7 +887,7 @@ func GetGatewayStatus(workDir string) map[string]any {
 			primaryIdx = loadedMeta.PrimarySlot
 		}
 	}
-	slots := buildTunnelSlotsStatus(savedSlots, primaryIdx, globalProto, cfRunning)
+	slots := buildTunnelSlotsStatusForDir(workDir, savedSlots, primaryIdx, globalProto, cfRunning)
 	for i, sl := range slots {
 		if sl.IsPrimary {
 			primaryIdx = i
@@ -908,14 +915,30 @@ func defaultFetchSUITunnelOverview(workDir string, cfRunning bool) *SUITunnelOve
 }
 
 func isHostIPv6Only(workDir string) bool {
-	if workDir == "" {
-		return false
+	return hostTunnelEdgeIPVersion(workDir) == 6
+}
+
+// hostTunnelEdgeIPVersion 按 workDir/network_mode 返回单栈宿主机应锁定的边缘 IP 版本：
+// ipv4_only -> 4, ipv6_only -> 6, dual_stack 或文件缺失 -> 0 (保持默认双栈交替)。
+func hostTunnelEdgeIPVersion(workDir string) int {
+	if strings.TrimSpace(workDir) == "" {
+		return 0
 	}
-	b, err := os.ReadFile(filepath.Join(workDir, "network_mode"))
-	if err != nil {
-		return false
+	for _, name := range []string{"network_mode", "network_stack"} {
+		b, err := os.ReadFile(filepath.Join(workDir, name))
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(string(b))) {
+		case "ipv4_only":
+			return 4
+		case "ipv6_only":
+			return 6
+		case "dual_stack":
+			return 0
+		}
 	}
-	return strings.TrimSpace(string(b)) == "ipv6_only"
+	return 0
 }
 
 func normalizeTunnelProto(p, fallback string) string {
@@ -933,11 +956,18 @@ func normalizeTunnelProto(p, fallback string) string {
 }
 
 func ensureDefaultTunnelSlots(existing []TunnelSlotMeta, globalProto string) []TunnelSlotMeta {
+	return ensureDefaultTunnelSlotsForDir("", existing, globalProto)
+}
+
+func ensureDefaultTunnelSlotsForDir(workDir string, existing []TunnelSlotMeta, globalProto string) []TunnelSlotMeta {
 	baseProto := normalizeTunnelProto(globalProto, "quic")
+	hostEdgeIP := hostTunnelEdgeIPVersion(workDir)
 	out := make([]TunnelSlotMeta, 4)
 	for i := 0; i < 4; i++ {
 		defaultIP := 4
-		if i%2 == 1 {
+		if hostEdgeIP == 4 || hostEdgeIP == 6 {
+			defaultIP = hostEdgeIP
+		} else if i%2 == 1 {
 			defaultIP = 6
 		}
 		out[i] = TunnelSlotMeta{
@@ -960,7 +990,12 @@ func ensureDefaultTunnelSlots(existing []TunnelSlotMeta, globalProto string) []T
 }
 
 func buildTunnelSlotsStatus(saved []TunnelSlotMeta, primaryIdx int, globalProto string, cfRunning bool) []TunnelSlotInfo {
-	cfgSlots := ensureDefaultTunnelSlots(saved, globalProto)
+	return buildTunnelSlotsStatusForDir("", saved, primaryIdx, globalProto, cfRunning)
+}
+
+func buildTunnelSlotsStatusForDir(workDir string, saved []TunnelSlotMeta, primaryIdx int, globalProto string, cfRunning bool) []TunnelSlotInfo {
+	cfgSlots := ensureDefaultTunnelSlotsForDir(workDir, saved, globalProto)
+	hostEdgeIP := hostTunnelEdgeIPVersion(workDir)
 	if live, ok := getCloudflaredSlotsSnapshot(); ok && len(live) > 0 {
 		out := make([]TunnelSlotInfo, 4)
 		for i := 0; i < 4; i++ {
@@ -998,7 +1033,9 @@ func buildTunnelSlotsStatus(saved []TunnelSlotMeta, primaryIdx int, globalProto 
 		cfg := cfgSlots[i]
 		ipVer := cfg.IPVersion
 		if ipVer == 0 {
-			if i%2 == 0 {
+			if hostEdgeIP == 4 || hostEdgeIP == 6 {
+				ipVer = hostEdgeIP
+			} else if i%2 == 0 {
 				ipVer = 4
 			} else {
 				ipVer = 6

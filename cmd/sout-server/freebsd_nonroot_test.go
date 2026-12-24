@@ -590,3 +590,45 @@ func TestToolSingboxApplyTuicOnlyPreservesCloudflaredAndZeroPortArgo(t *testing.
 		t.Fatalf("should not synthesize zero-port hysteria2 when HY2_PORT is unset, got: %s", string(afterBlob))
 	}
 }
+
+func TestSingleStackNetworkModeLocksTunnelSlotsAndEdgeIPVersion(t *testing.T) {
+	t.Run("ipv4_only_locks_all_slots_to_v4", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "network_mode"), []byte("ipv4_only\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		slots := ensureDefaultTunnelSlotsForDir(dir, nil, "quic")
+		if len(slots) != 4 {
+			t.Fatalf("expected 4 slots, got %d", len(slots))
+		}
+		for i, s := range slots {
+			if s.IPVersion != 4 {
+				t.Fatalf("slot %d expected IPVersion=4 in ipv4_only mode, got %d", i, s.IPVersion)
+			}
+		}
+	})
+
+	t.Run("ipv6_only_locks_all_slots_to_v6", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "network_mode"), []byte("ipv6_only\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		slots := ensureDefaultTunnelSlotsForDir(dir, nil, "quic")
+		for i, s := range slots {
+			if s.IPVersion != 6 {
+				t.Fatalf("slot %d expected IPVersion=6 in ipv6_only mode, got %d", i, s.IPVersion)
+			}
+		}
+	})
+
+	t.Run("dual_stack_keeps_alternating_v4_v6", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "network_mode"), []byte("dual_stack\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		slots := ensureDefaultTunnelSlotsForDir(dir, nil, "quic")
+		if slots[0].IPVersion != 4 || slots[1].IPVersion != 6 || slots[2].IPVersion != 4 || slots[3].IPVersion != 6 {
+			t.Fatalf("expected alternating 4/6/4/6 in dual_stack, got %+v", slots)
+		}
+	})
+}

@@ -71,7 +71,7 @@ type embeddedQuickTunnel struct {
 	svc       *cloudflared.Service
 }
 
-func startEmbeddedQuickTunnel(originURL, protocol string, onHostname func(string)) (*embeddedQuickTunnel, error) {
+func startEmbeddedQuickTunnel(originURL, protocol string, edgeIPVersion int, onHostname func(string)) (*embeddedQuickTunnel, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	qt := &embeddedQuickTunnel{
 		originURL: originURL,
@@ -135,6 +135,7 @@ func startEmbeddedQuickTunnel(originURL, protocol string, onHostname func(string
 				},
 				HAConnections: 1,
 				Protocol:      proto,
+				EdgeIPVersion: edgeIPVersion,
 				ClientVersion: version,
 			})
 			if err != nil {

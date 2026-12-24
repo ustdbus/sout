@@ -23,7 +23,7 @@ func updateCloudflaredSlotConfig(index int, protocol string, ipVersion int, setP
 
 type embeddedQuickTunnel struct{}
 
-func startEmbeddedQuickTunnel(originURL, protocol string, onHostname func(string)) (*embeddedQuickTunnel, error) {
+func startEmbeddedQuickTunnel(originURL, protocol string, edgeIPVersion int, onHostname func(string)) (*embeddedQuickTunnel, error) {
 	return nil, fmt.Errorf("当前构建未启用 with_cloudflared 标签，无法启动内嵌临时隧道")
 }
 

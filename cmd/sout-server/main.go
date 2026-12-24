@@ -1020,7 +1020,7 @@ func apiTunnelHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		meta.TunnelSlots = ensureDefaultTunnelSlots(meta.TunnelSlots, meta.Protocol)
+		meta.TunnelSlots = ensureDefaultTunnelSlotsForDir(workDir, meta.TunnelSlots, meta.Protocol)
 		proto := strings.ToLower(strings.TrimSpace(req.Protocol))
 		if proto != "" && proto != "quic" && proto != "http2" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "协议仅支持 quic 或 http2"})
@@ -1319,6 +1319,9 @@ func handleEmbeddedTunnelAction(w http.ResponseWriter, action, domain, token str
 				}
 				if token != "" {
 					if cfCfg := buildEmbeddedCloudflaredInboundConfig(token, protocol); cfCfg != nil {
+						if hostEdgeIP := hostTunnelEdgeIPVersion(workDir); hostEdgeIP == 4 || hostEdgeIP == 6 {
+							cfCfg["edge_ip_version"] = hostEdgeIP
+						}
 						nextInbs = append(nextInbs, cfCfg)
 					}
 				}
