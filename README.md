@@ -7,23 +7,25 @@
 ---
 ## 一键安装
 
-在 Linux 服务器（Ubuntu / Debian / CentOS / Alpine 等）上执行：
+统一使用 `install.sh` 入口，脚本会自动识别 **Linux (`amd64`/`arm64`)** 与 **FreeBSD/amd64（非 root）** 环境，拉取对应平台的预编译包并进入一致的交互式引导：
+
+**Linux 服务器（Ubuntu / Debian / CentOS / Alpine 等）：**
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/ustdbus/sout/main/install.sh)
 ```
 
-在 FreeBSD/amd64（非 root 环境）上执行：
+**FreeBSD / amd64（非 root 环境，兼容无 `bash` 的原生 `/bin/sh`）：**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ustdbus/sout/main/install-freebsd.sh -o /tmp/install-freebsd.sh && sh /tmp/install-freebsd.sh
+curl -fsSL https://raw.githubusercontent.com/ustdbus/sout/main/install.sh -o /tmp/install.sh && sh /tmp/install.sh
 ```
 
 > 若系统未安装 `curl`，可直接使用 FreeBSD 原生 `fetch`：
 > ```sh
-> fetch -o /tmp/install-freebsd.sh https://raw.githubusercontent.com/ustdbus/sout/main/install-freebsd.sh && sh /tmp/install-freebsd.sh
+> fetch -o /tmp/install.sh https://raw.githubusercontent.com/ustdbus/sout/main/install.sh && sh /tmp/install.sh
 > ```
-> 若直接运行 `install.sh`，在检测到 FreeBSD 系统时也会自动路由至 `install-freebsd.sh`。
+> 安装引导在选择内嵌 `sing-box` 后端（FreeBSD 自动选择）时，会统一询问是否启用 **动态回环端口配置 (`127.0.0.1:0`)**（回车默认 `N`，输入 `Y` 启用；内部端口紧张的机器如 Serv00 建议开启）。
 
 ---
 
@@ -32,12 +34,13 @@ curl -fsSL https://raw.githubusercontent.com/ustdbus/sout/main/install-freebsd.s
 sout 原生支持 **FreeBSD/amd64 非 root 环境**（无需 systemd/OpenRC，无需 sudo/root 权限）：
 
 - **零 root 依赖**：所有二进制、配置与运行日志统一保存在 `$HOME/sout`（可通过 `-dir` 或 `SOUT_DIR` 自定义），不触碰 `/etc`、`/var`、`/usr/local`。
-- **动态端口与内嵌隧道**：
-  - Web 管理端口默认 `-web 0`（动态监听 `127.0.0.1:0`，实际端口自动写入 `$HOME/sout/web.port`），也可通过 `--web-port <PORT>` 指定固定端口；
-  - 内置网关回源端口支持设为 `0`（实际端口写入 `$HOME/sout/gateway.port`），配合内嵌 Cloudflare Tunnel（免费临时隧道或固定隧道）即可在不暴露本地端口的情况下访问面板、导出订阅与使用 VLESS-Argo 节点。
+- **动态回环端口与内嵌隧道**：
+  - 安装引导默认 `N`（固定端口，Web 默认 `43322`、网关回源默认 `8081`，可按需填写预留端口）；输入 `Y`（或传 `--dynamic-loopback`）即启用动态回环端口，Web 面板（反代/隧道模式下）与 `vless-argo` 节点自动绑定 `127.0.0.1:0`（实际端口写入 `$HOME/sout/web.port`），不占用固定端口额度；
+  - 启用后也可随时在 Web 面板右上角 **「⚙ 设置」→「动态回环端口配置」** 中一键开启或关闭，统一联动 Web 面板与 `vless-argo` 节点；
+  - 配合内嵌 Cloudflare Tunnel（免费临时隧道或固定隧道）即可完成面板访问、订阅导出与 `vless-argo` 穿透。
 - **离线 / 本地二进制安装**：
   ```sh
-  sh install-freebsd.sh --bin /path/to/sout-server --quick-tunnel
+  sh install-freebsd.sh --bin /path/to/sout-server --dynamic-loopback --quick-tunnel
   ```
 
 ### FreeBSD 常用运维命令
@@ -103,7 +106,7 @@ sout 针对超小内存 VPS 与轻量容器（如 Alpine、Debian 极限环境�
 ### 1. 顶部状态与全量订阅导出
 * **`s-ui 已连接`**：当系统自动检测并成功对接本地 s-ui 面板后，顶部会显示绿色连接徽章。
 * **`导出全部链接`**：点击可一键直达 `/sub` 专属订阅接口。支持 Base64 / 纯文本自适应导出**全部母机直连节点与已添加的家宽分流节点**，可直接导入各类代理客户端。
-* **`⚙ 设置`**：支持动态修改访问口令、访问路径、管理端口、监听地址（支持一键绑定 `127.0.0.1`）以及反向代理自定义面板 URL。
+* **`⚙ 设置`**：支持动态修改访问口令、访问路径、**动态回环端口配置 (`127.0.0.1:0`)**、管理端口、监听地址（支持一键绑定 `127.0.0.1`）以及反向代理自定义面板 URL。
 
 ---
 
