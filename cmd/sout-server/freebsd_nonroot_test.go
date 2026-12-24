@@ -719,19 +719,115 @@ func TestDynamicLoopbackFlagPriorityAndInitBaseNodes(t *testing.T) {
 		t.Fatalf("expected true when dynamic_loopback=1 on linux root")
 	}
 
-	// 3. 显式环境变量 SOUT_RESTRICTED_PORTS=0 优先级高于文件与 FreeBSD 默认值
+	// 3. 显式环境变量 SOUT_RESTRICTED_PORTS 在无标志文件时生效，但 workDir/dynamic_loopback 持久化配置优先级最高
 	runtimeCfgMu.Lock()
 	runtimeGOOSOverride = "freebsd"
 	runtimeCfgMu.Unlock()
+	_ = os.Remove(filepath.Join(dir, "dynamic_loopback"))
 	t.Setenv("SOUT_RESTRICTED_PORTS", "0")
 	if isRestrictedPortEnv() {
-		t.Fatalf("expected explicit SOUT_RESTRICTED_PORTS=0 to override freebsd default")
+		t.Fatalf("expected explicit SOUT_RESTRICTED_PORTS=0 to override freebsd default when flag file absent")
 	}
-	t.Setenv("SOUT_RESTRICTED_PORTS", "")
-	if err := os.WriteFile(filepath.Join(dir, "dynamic_loopback"), []byte("0\n"), 0600); err != nil {
+	if err := setDynamicLoopbackFlag(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if !isRestrictedPortEnv() {
+		t.Fatalf("expected setDynamicLoopbackFlag(true) to enable dynamic loopback")
+	}
+	if err := setDynamicLoopbackFlag(dir, false); err != nil {
 		t.Fatal(err)
 	}
 	if isRestrictedPortEnv() {
-		t.Fatalf("expected explicit dynamic_loopback=0 file to disable on freebsd")
+		t.Fatalf("expected setDynamicLoopbackFlag(false) to disable dynamic loopback even on freebsd")
+	}
+}
+
+func TestApplyGlobalDynamicLoopback_SyncsArgoAndGateway(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SOUT_DIR", dir)
+	if err := os.WriteFile(filepath.Join(dir, "panel_mode"), []byte("sing-box\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sbPath := filepath.Join(dir, "singbox_config.json")
+	cfg := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-argo-sync",
+				"listen":      "127.0.0.1",
+				"listen_port": 2082,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555"}},
+				"transport":   map[string]any{"type": "ws", "path": "/wsargo", "headers": map[string]any{"Host": "demo.example.com"}},
+			},
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-reality-keep",
+				"listen":      "::",
+				"listen_port": 44590,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision"}},
+				"tls":         map[string]any{"enabled": true, "server_name": "apple.com", "reality": map[string]any{"enabled": true}},
+			},
+		},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+		"route":     map[string]any{"final": "direct"},
+	}
+	blob, _ := json.MarshalIndent(cfg, "", "  ")
+	if err := os.WriteFile(sbPath, blob, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	metaPath := filepath.Join(dir, "gateway_meta.json")
+	meta := map[string]any{
+		"enabled":     false,
+		"sout_port":   43322,
+		"node_port":   2082,
+		"tunnel_port": 8081,
+		"sout_path":   "sout",
+		"ws_path":     "wsargo",
+	}
+	metaBlob, _ := json.MarshalIndent(meta, "", "  ")
+	if err := os.WriteFile(metaPath, metaBlob, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 开启全局动态回环：vless-argo 切为 127.0.0.1:0，reality 保持 44590，gateway_meta 同步为 0
+	if err := applyGlobalDynamicLoopback(dir, true, 0); err != nil {
+		t.Fatalf("applyGlobalDynamicLoopback(true) failed: %v", err)
+	}
+	var afterOn map[string]any
+	b1, _ := os.ReadFile(sbPath)
+	_ = json.Unmarshal(b1, &afterOn)
+	inbs1 := afterOn["inbounds"].([]any)
+	if int(getFloat(inbs1[0].(map[string]any)["listen_port"])) != 0 {
+		t.Fatalf("expected argo listen_port=0 after enabling dynamic loopback, got %v", inbs1[0])
+	}
+	if int(getFloat(inbs1[1].(map[string]any)["listen_port"])) != 44590 {
+		t.Fatalf("expected reality port 44590 untouched, got %v", inbs1[1])
+	}
+	var meta1 map[string]any
+	mb1, _ := os.ReadFile(metaPath)
+	_ = json.Unmarshal(mb1, &meta1)
+	if int(getFloat(meta1["sout_port"])) != 0 || int(getFloat(meta1["node_port"])) != 0 {
+		t.Fatalf("expected gateway_meta sout_port=0 and node_port=0, got %+v", meta1)
+	}
+
+	// 2. 关闭全局动态回环：vless-argo 自动恢复为非 0 固定本地端口，gateway_meta 同步恢复
+	if err := applyGlobalDynamicLoopback(dir, false, 43322); err != nil {
+		t.Fatalf("applyGlobalDynamicLoopback(false) failed: %v", err)
+	}
+	var afterOff map[string]any
+	b2, _ := os.ReadFile(sbPath)
+	_ = json.Unmarshal(b2, &afterOff)
+	inbs2 := afterOff["inbounds"].([]any)
+	restoredPort := int(getFloat(inbs2[0].(map[string]any)["listen_port"]))
+	if restoredPort <= 0 || restoredPort > 65535 {
+		t.Fatalf("expected argo restored to valid fixed port, got %d", restoredPort)
+	}
+	var meta2 map[string]any
+	mb2, _ := os.ReadFile(metaPath)
+	_ = json.Unmarshal(mb2, &meta2)
+	if int(getFloat(meta2["sout_port"])) != 43322 || int(getFloat(meta2["node_port"])) != restoredPort {
+		t.Fatalf("expected gateway_meta sout_port=43322 and node_port=%d, got %+v", restoredPort, meta2)
 	}
 }

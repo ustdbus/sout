@@ -755,17 +755,19 @@ func apiCred(m *Manager) http.HandlerFunc {
 
 func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 	type settingsReq struct {
-		Password   *string `json:"password"`
-		BasePath   *string `json:"base_path"`
-		Port       *int    `json:"port"`
-		ListenAddr *string `json:"listen_addr"`
-		PanelURL   *string `json:"panel_url"`
-		SSLEnabled *bool   `json:"ssl_enabled"`
-		SSLDomain  *string `json:"ssl_domain"`
-		SSLCert    *string `json:"ssl_cert"`
-		SSLKey     *string `json:"ssl_key"`
+		Password        *string `json:"password"`
+		BasePath        *string `json:"base_path"`
+		Port            *int    `json:"port"`
+		ListenAddr      *string `json:"listen_addr"`
+		PanelURL        *string `json:"panel_url"`
+		SSLEnabled      *bool   `json:"ssl_enabled"`
+		SSLDomain       *string `json:"ssl_domain"`
+		SSLCert         *string `json:"ssl_cert"`
+		SSLKey          *string `json:"ssl_key"`
+		DynamicLoopback *bool   `json:"dynamic_loopback"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		workDir := resolveWorkDir(currentBasePathDir())
 		if r.Method == http.MethodPost {
 			var in settingsReq
 			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -787,7 +789,7 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 				}
 				cleanNewBP := strings.Trim(newBP, "/")
 				if cleanNewBP != "" {
-					syncGatewayBasePath(currentBasePathDir(), oldBP, cleanNewBP)
+					syncGatewayBasePath(workDir, oldBP, cleanNewBP)
 				}
 			}
 			if in.PanelURL != nil {
@@ -800,6 +802,40 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 				webSettingsMu.Unlock()
 				_ = saveWebSettings()
 			}
+
+			gwEnabled := false
+			if gwSt := GetGatewayStatus(workDir); gwSt != nil {
+				if en, ok := gwSt["enabled"].(bool); ok && en {
+					gwEnabled = true
+				}
+			}
+
+			dynToggled := false
+			if in.DynamicLoopback != nil {
+				desired := *in.DynamicLoopback
+				if desired && getActivePanelMode(workDir) == "s-ui" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "动态回环端口配置仅适用于内嵌 sing-box 模式"})
+					return
+				}
+				if err := setDynamicLoopbackFlag(workDir, desired); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存动态回环配置失败: " + err.Error()})
+					return
+				}
+				dynToggled = true
+				if desired && gwEnabled {
+					zero := 0
+					loopback := "127.0.0.1"
+					in.Port = &zero
+					in.ListenAddr = &loopback
+				} else if !desired {
+					curCfg := getWebSettings()
+					if (in.Port == nil || *in.Port <= 0) && curCfg.Port <= 0 {
+						defP := 43322
+						in.Port = &defP
+					}
+				}
+			}
+
 			if in.Port != nil || in.ListenAddr != nil || in.SSLEnabled != nil || in.SSLDomain != nil || in.SSLCert != nil || in.SSLKey != nil {
 				next := getWebSettings()
 				if in.Port != nil {
@@ -825,6 +861,14 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 					return
 				}
 			}
+
+			if dynToggled {
+				if err := applyGlobalDynamicLoopback(workDir, *in.DynamicLoopback, getWebSettings().Port); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步动态回环配置失败: " + err.Error()})
+					return
+				}
+				invalidateInbounds()
+			}
 		}
 
 		cfg := getWebSettings()
@@ -832,23 +876,145 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 		if listen == "" {
 			listen = "0.0.0.0"
 		}
+		gwStatus := GetGatewayStatus(workDir)
+		gwEnabled := false
+		if gwStatus != nil {
+			if en, ok := gwStatus["enabled"].(bool); ok && en {
+				gwEnabled = true
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"base_path":    currentBasePath(),
-			"port":         cfg.Port,
-			"actual_port":  srv.getActualPort(),
-			"listen_addr":  listen,
-			"panel_url":    cfg.PanelURL,
-			"ssl_enabled":  cfg.SSLEnabled,
-			"ssl_domain":   cfg.SSLDomain,
-			"ssl_cert":     cfg.SSLCert,
-			"ssl_key":      cfg.SSLKey,
-			"scheme":       cfg.schemeString(),
-			"has_password": true,
-			"sub_token":    auth.subToken(),
-			"version":      version,
-			"tunnel":       GetGatewayStatus(currentBasePathDir()),
+			"base_path":        currentBasePath(),
+			"port":             cfg.Port,
+			"actual_port":      srv.getActualPort(),
+			"listen_addr":      listen,
+			"panel_url":        cfg.PanelURL,
+			"ssl_enabled":      cfg.SSLEnabled,
+			"ssl_domain":       cfg.SSLDomain,
+			"ssl_cert":         cfg.SSLCert,
+			"ssl_key":          cfg.SSLKey,
+			"scheme":           cfg.schemeString(),
+			"has_password":     true,
+			"sub_token":        auth.subToken(),
+			"version":          version,
+			"panel_mode":       getActivePanelMode(workDir),
+			"dynamic_loopback": isRestrictedPortEnv(),
+			"gateway_enabled":  gwEnabled,
+			"tunnel":           gwStatus,
 		})
 	}
+}
+
+// applyGlobalDynamicLoopback 在「系统设置」中切换动态回环端口时，统一同步内嵌 sing-box 的 vless-argo 入站与 gateway_meta.json
+func applyGlobalDynamicLoopback(workDir string, enabled bool, webPort int) error {
+	workDir = resolveWorkDir(workDir)
+	var syncedNodePort = -1
+
+	if getActivePanelMode(workDir) != "s-ui" {
+		if sb, err := DetectSingBox(workDir); err == nil {
+			sb.mu.Lock()
+			cfg, loadErr := sb.loadConfig()
+			if loadErr == nil {
+				inbounds, _ := cfg["inbounds"].([]any)
+				usedPorts := make(map[int]bool)
+				for _, raw := range inbounds {
+					if m, ok := raw.(map[string]any); ok {
+						if p := int(getFloat(m["listen_port"])); p > 0 {
+							usedPorts[p] = true
+						}
+					}
+				}
+				cfgChanged := false
+				for _, raw := range inbounds {
+					m, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					tag, _ := m["tag"].(string)
+					typ, _ := m["type"].(string)
+					tagLower := strings.ToLower(tag)
+					typLower := strings.ToLower(typ)
+					isWS := false
+					if tr, ok := m["transport"].(map[string]any); ok && tr != nil {
+						if tt, _ := tr["type"].(string); strings.ToLower(tt) == "ws" {
+							isWS = true
+						}
+					}
+					isCdnTLS := isSingBoxCdnTLSInboundMap(m)
+					isArgo := !isCdnTLS && (strings.Contains(tagLower, "argo") || (typLower == "vless" && isWS && m["tls"] == nil))
+					if !isArgo {
+						continue
+					}
+
+					curListen, _ := m["listen"].(string)
+					curPort := int(getFloat(m["listen_port"]))
+					if enabled {
+						if curListen != "127.0.0.1" || curPort != 0 {
+							m["listen"] = "127.0.0.1"
+							m["listen_port"] = float64(0)
+							cfgChanged = true
+						}
+						syncedNodePort = 0
+					} else {
+						targetPort := curPort
+						if targetPort <= 0 {
+							targetPort = 2082
+							if usedPorts[targetPort] || !portAvailable(targetPort) {
+								targetPort = findFreePortExcluding(0, usedPorts)
+							}
+							m["listen"] = "127.0.0.1"
+							m["listen_port"] = float64(targetPort)
+							cfgChanged = true
+						}
+						syncedNodePort = targetPort
+					}
+					break
+				}
+				if cfgChanged {
+					if saveErr := sb.saveConfig(cfg); saveErr != nil {
+						sb.mu.Unlock()
+						return saveErr
+					}
+				}
+			}
+			sb.mu.Unlock()
+		}
+	}
+
+	// 同步 gateway_meta.json 中的 sout_port 与 node_port 并热重载反代网关
+	metaPath := filepath.Join(workDir, "gateway_meta.json")
+	if data, err := os.ReadFile(metaPath); err == nil {
+		var meta map[string]any
+		if json.Unmarshal(data, &meta) == nil {
+			metaChanged := false
+			if enabled {
+				if int(getFloat(meta["sout_port"])) != 0 && webPort == 0 {
+					meta["sout_port"] = 0
+					metaChanged = true
+				}
+				if syncedNodePort == 0 && int(getFloat(meta["node_port"])) != 0 {
+					meta["node_port"] = 0
+					metaChanged = true
+				}
+			} else {
+				if webPort > 0 && int(getFloat(meta["sout_port"])) != webPort {
+					meta["sout_port"] = webPort
+					metaChanged = true
+				}
+				if syncedNodePort > 0 && int(getFloat(meta["node_port"])) != syncedNodePort {
+					meta["node_port"] = syncedNodePort
+					metaChanged = true
+				}
+			}
+			if metaChanged {
+				if out, err := json.MarshalIndent(meta, "", "  "); err == nil {
+					_ = atomicWriteFile(metaPath, out, 0600)
+				}
+			}
+			ReloadGateway(workDir)
+		}
+	}
+	return nil
 }
 
 func syncGatewayBasePath(dir, oldBP, newBP string) {

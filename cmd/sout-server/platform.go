@@ -72,18 +72,18 @@ func parseBoolFlag(val string) (bool, bool) {
 }
 
 // isRestrictedPortEnv 判断是否启用动态回环端口与权限拒绝自动回退
-// 优先级：1) 显式环境变量 SOUT_RESTRICTED_PORTS；2) workDir/dynamic_loopback 持久化开关；3) FreeBSD/非 root 默认启用
+// 优先级：1) workDir/dynamic_loopback 持久化开关（安装引导或 Web 设置保存）；2) 环境变量 SOUT_RESTRICTED_PORTS；3) FreeBSD/非 root 默认启用
 func isRestrictedPortEnv() bool {
-	if raw, ok := os.LookupEnv("SOUT_RESTRICTED_PORTS"); ok && strings.TrimSpace(raw) != "" {
-		if b, valid := parseBoolFlag(raw); valid {
-			return b
-		}
-	}
 	if wd := getWorkDir(); wd != "" {
 		if data, err := os.ReadFile(filepath.Join(wd, "dynamic_loopback")); err == nil {
 			if b, valid := parseBoolFlag(string(data)); valid {
 				return b
 			}
+		}
+	}
+	if raw, ok := os.LookupEnv("SOUT_RESTRICTED_PORTS"); ok && strings.TrimSpace(raw) != "" {
+		if b, valid := parseBoolFlag(raw); valid {
+			return b
 		}
 	}
 	if currentGOOS() == "freebsd" {
@@ -93,6 +93,23 @@ func isRestrictedPortEnv() bool {
 		return true
 	}
 	return false
+}
+
+// setDynamicLoopbackFlag 持久化全局动态回环端口开关，并同步刷新当前进程环境变量
+func setDynamicLoopbackFlag(workDir string, enabled bool) error {
+	workDir = resolveWorkDir(workDir)
+	if err := os.MkdirAll(workDir, 0700); err != nil {
+		return err
+	}
+	val := "0"
+	if enabled {
+		val = "1"
+	}
+	if err := atomicWriteFile(filepath.Join(workDir, "dynamic_loopback"), []byte(val+"\n"), 0600); err != nil {
+		return err
+	}
+	_ = os.Setenv("SOUT_RESTRICTED_PORTS", val)
+	return nil
 }
 
 // defaultWorkDirFor 根据平台、非 root 标志、环境变量与用户家目录计算默认工作目录

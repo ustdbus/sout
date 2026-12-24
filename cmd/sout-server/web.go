@@ -730,13 +730,7 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
           <span style="background:var(--panel);padding:0 12px;position:relative;z-index:1">服务端</span>
           <div style="position:absolute;top:50%;left:0;right:0;height:1px;background:var(--line)"></div>
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;flex-wrap:wrap">
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text);user-select:none" title="适用于隧道内网反代节点：由系统内核自动分配本机回环临时端口 (127.0.0.1:0)，不占用固定端口额度">
-            <input type="checkbox" id="nodeDynamicLoopbackToggle" style="width:14px;height:14px;accent-color:var(--accent);cursor:pointer">
-            <span>动态回环端口 <span style="color:var(--dim);font-size:11px">(127.0.0.1:0，内网反代专用)</span></span>
-          </label>
-          <span style="font-size:12px;color:var(--dim);font-weight:500">监听</span>
-        </div>
+        <div style="text-align:right;font-size:12px;color:var(--dim);margin-bottom:6px;font-weight:500">监听</div>
         <div id="nodeFixedListenGrid" style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div class="card-input-box" id="nodeListenAddrBox" style="position:relative;background:var(--input-bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px;cursor:pointer;user-select:none;transition:border-color .15s">
             <span style="display:block;color:var(--dim);font-size:11px;margin-bottom:4px">地址</span>
@@ -765,7 +759,7 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
         <div id="nodeDynamicLoopbackCard" style="display:none;background:var(--input-bg);border:1px solid var(--line);border-radius:6px;padding:10px 12px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <span style="font-size:12px;color:var(--text);font-weight:600">127.0.0.1:0 <span style="color:var(--accent);font-weight:500" id="nodeDynamicRuntimePortText">（内核自动分配）</span></span>
-            <span style="font-size:11px;color:var(--dim)">仅用于内网隧道回源，不与固定端口冲突</span>
+            <span style="font-size:11px;color:var(--dim)">由右上角「设置 → 动态回环端口配置」统一管理</span>
           </div>
         </div>
       </div>
@@ -869,14 +863,27 @@ button.tn-danger-btn:hover:not(:disabled){background:color-mix(in oklab,var(--ba
       <label class="f"><span>访问路径 (URL 前缀)</span>
         <input id="setPath" type="text" placeholder="如 soute1e47086 (留空则无前缀)" autocomplete="off">
         <span style="font-size:11px;color:var(--dim);margin-top:2px">⚠️ 提示：若使用反向代理（域名/隧道）访问，请勿随意修改此项，否则将导致反代失效出现 404</span></label>
-      <label class="f"><span>管理端口</span>
-        <input id="setPort" type="text" inputmode="numeric"></label>
-      <label class="f"><span>监听地址</span>
-        <select id="setListen">
-          <option value="0.0.0.0">0.0.0.0 (公网直接访问)</option>
-          <option value="127.0.0.1">127.0.0.1 (仅内网，用于反代)</option>
-        </select>
-      </label>
+      <div id="setDynamicLoopbackBox" style="background:var(--surface-2);border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin:10px 0">
+        <label id="setDynamicLoopbackLabel" style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:13px;user-select:none">
+          <input type="checkbox" id="setDynamicLoopback" style="width:16px;height:16px;accent-color:var(--accent);cursor:pointer">
+          <span>动态回环端口配置 <span style="font-weight:400;font-size:11px;color:var(--dim)">(127.0.0.1:0)</span></span>
+        </label>
+        <div id="setDynamicLoopbackDesc" style="font-size:11px;color:var(--dim);margin-top:6px;line-height:1.5">
+          💡 内部端口紧张的机器（如 serv00）建议开启。开启后将统一接管隧道/反代模式下的 Web 面板端口与内嵌 sing-box 隧道回源节点 (vless-argo) 端口。
+        </div>
+        <div id="setDynamicLoopbackRuntimeHint" style="display:none;font-size:11px;color:var(--accent);margin-top:6px"></div>
+      </div>
+
+      <div id="setFixedPortGroup">
+        <label class="f"><span>管理端口</span>
+          <input id="setPort" type="text" inputmode="numeric"></label>
+        <label class="f"><span>监听地址</span>
+          <select id="setListen">
+            <option value="0.0.0.0">0.0.0.0 (公网直接访问)</option>
+            <option value="127.0.0.1">127.0.0.1 (仅内网，用于反代)</option>
+          </select>
+        </label>
+      </div>
       <label class="f"><span>面板 URL (如 https://example.com 或 https://example.com/，不带路径)</span>
         <input id="setPanelUrl" type="text" placeholder="如 https://example.com 或 https://example.com/"></label>
 
@@ -2105,11 +2112,11 @@ async function poll(){
 let editNodeTargetID = 0;
 let editNodeIsCdnTls = false;
 let editNodeRuntimePort = 0;
+let editNodeIsDynamicLoopback = false;
 
 function applyDynamicLoopbackUI(enabled, runtimePort){
   const isDyn = !!enabled;
-  const toggle = $('#nodeDynamicLoopbackToggle');
-  if(toggle) toggle.checked = isDyn;
+  editNodeIsDynamicLoopback = isDyn;
   const fixedGrid = $('#nodeFixedListenGrid');
   const dynCard = $('#nodeDynamicLoopbackCard');
   if(fixedGrid) fixedGrid.style.display = isDyn ? 'none' : 'grid';
@@ -2123,10 +2130,6 @@ function applyDynamicLoopbackUI(enabled, runtimePort){
     setListenAddr('127.0.0.1');
   }
 }
-
-$('#nodeDynamicLoopbackToggle').onchange = e => {
-  applyDynamicLoopbackUI(e.target.checked);
-};
 
 function setListenAddr(val){
   const realVal = (val === '127.0.0.1') ? '127.0.0.1' : '::';
@@ -2628,7 +2631,7 @@ $('#confirmChooseExitBtn').onclick = async e => {
 $('#saveEditNodeBtn').onclick = async () => {
   if(!editNodeTargetID) return;
   const rawText = $('#nodeClientAddrsText').value.trim();
-  const isDynamicLoopback = !!($('#nodeDynamicLoopbackToggle') && $('#nodeDynamicLoopbackToggle').checked);
+  const isDynamicLoopback = !!editNodeIsDynamicLoopback;
   const listenAddr = isDynamicLoopback ? '127.0.0.1' : $('#nodeListenAddr').value;
   const listenPortStr = $('#nodeListenPort').value.trim();
 
@@ -4708,6 +4711,39 @@ function initCertEvents() {
 }
 
 let initialBasePath = '';
+let settingsGatewayEnabled = false;
+let settingsActualPort = 0;
+let settingsPanelMode = 'sing-box';
+
+function syncSettingsDynamicLoopbackUI(){
+  const cb = $('#setDynamicLoopback');
+  const fixedGroup = $('#setFixedPortGroup');
+  const runtimeHint = $('#setDynamicLoopbackRuntimeHint');
+  if(!cb) return;
+  const isDyn = !!cb.checked;
+  const hideFixedWeb = isDyn && settingsGatewayEnabled;
+  if(fixedGroup) fixedGroup.style.display = hideFixedWeb ? 'none' : 'block';
+  if(runtimeHint){
+    if(hideFixedWeb){
+      runtimeHint.style.display = 'block';
+      runtimeHint.textContent = settingsActualPort > 0
+        ? ('当前 Web 面板由动态回环托管：127.0.0.1:' + settingsActualPort + '（通过隧道/反代网关访问）')
+        : '保存后 Web 面板与 vless-argo 节点将自动切换为 127.0.0.1:0 动态回环端口';
+    } else if(isDyn){
+      runtimeHint.style.display = 'block';
+      runtimeHint.textContent = '当前未开启隧道网关，Web 面板仍保留下方固定端口供直连访问；vless-argo 隧道节点将使用动态回环端口。';
+    } else {
+      runtimeHint.style.display = 'none';
+    }
+  }
+  if(!isDyn && (!$('#setPort').value.trim() || $('#setPort').value.trim() === '0')){
+    $('#setPort').value = '43322';
+  }
+}
+
+if($('#setDynamicLoopback')){
+  $('#setDynamicLoopback').onchange = () => syncSettingsDynamicLoopbackUI();
+}
 
 $('#settingsBtn').onclick = async () => {
   openModal('settingsModal');
@@ -4715,8 +4751,12 @@ $('#settingsBtn').onclick = async () => {
   try{
     const s = await api('/api/settings');
     initialBasePath = (s.base_path || '').replace(/^\/+|\/+$/g, '');
+    settingsGatewayEnabled = !!(s.gateway_enabled || (s.tunnel && s.tunnel.enabled));
+    settingsActualPort = Number(s.actual_port || 0);
+    settingsPanelMode = s.panel_mode || 'sing-box';
+
     $('#setPath').value = initialBasePath;
-    $('#setPort').value = s.port || '';
+    $('#setPort').value = (s.port && s.port > 0) ? s.port : (s.dynamic_loopback && settingsGatewayEnabled ? '' : (s.actual_port || 43322));
     $('#setListen').value = (s.listen_addr === '127.0.0.1') ? '127.0.0.1' : '0.0.0.0';
     $('#setPanelUrl').value = s.panel_url || '';
     $('#setSSLEnabled').checked = !!s.ssl_enabled;
@@ -4724,6 +4764,24 @@ $('#settingsBtn').onclick = async () => {
     $('#setSSLDomain').value = s.ssl_domain || '';
     $('#setSSLKey').value = s.ssl_key || '';
     $('#setSSLCert').value = s.ssl_cert || '';
+
+    const dlCb = $('#setDynamicLoopback');
+    const dlLabel = $('#setDynamicLoopbackLabel');
+    const dlDesc = $('#setDynamicLoopbackDesc');
+    if(dlCb){
+      if(settingsPanelMode === 's-ui'){
+        dlCb.checked = false;
+        dlCb.disabled = true;
+        if(dlLabel) dlLabel.style.cursor = 'not-allowed';
+        if(dlDesc) dlDesc.textContent = '当前为 s-ui 独立面板模式，动态回环端口仅适用于内嵌 sing-box 单核模式。';
+      } else {
+        dlCb.disabled = false;
+        dlCb.checked = !!s.dynamic_loopback;
+        if(dlLabel) dlLabel.style.cursor = 'pointer';
+        if(dlDesc) dlDesc.textContent = '💡 内部端口紧张的机器（如 serv00）建议开启。开启后将统一接管隧道/反代模式下的 Web 面板端口与内嵌 sing-box 隧道回源节点 (vless-argo) 端口。';
+      }
+      syncSettingsDynamicLoopbackUI();
+    }
   }catch(e){}
 };
 
@@ -4740,10 +4798,18 @@ $('#saveSettingsBtn').onclick = async e => {
     body.base_path = currentInputPath;
   }
 
+  const dlCb = $('#setDynamicLoopback');
+  const isDyn = !!(dlCb && !dlCb.disabled && dlCb.checked);
+  if(settingsPanelMode !== 's-ui' && dlCb){
+    body.dynamic_loopback = isDyn;
+  }
+
   e.target.disabled = true;
-  const port = parseInt($('#setPort').value.trim(), 10);
-  if(port) body.port = port;
-  body.listen_addr = $('#setListen').value;
+  if(!(isDyn && settingsGatewayEnabled)){
+    const port = parseInt($('#setPort').value.trim(), 10);
+    if(port) body.port = port;
+    body.listen_addr = $('#setListen').value;
+  }
   body.panel_url = $('#setPanelUrl').value.trim();
   body.ssl_enabled = $('#setSSLEnabled').checked;
   body.ssl_domain = $('#setSSLDomain').value.trim();
@@ -4757,6 +4823,7 @@ $('#saveSettingsBtn').onclick = async e => {
     });
     toast('设置已保存');
     closeModal('settingsModal');
+    poll();
     if(body.base_path !== undefined && body.base_path !== initialBasePath) {
       setTimeout(() => {
         const bp = (body.base_path ? '/' + body.base_path : '') + '/';
