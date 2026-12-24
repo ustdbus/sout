@@ -454,6 +454,9 @@ func ensureEmbeddedNamedTunnelInbound(workDir, token, protocol string) {
 				curTok, _ := m["token"].(string)
 				curProto, _ := m["protocol"].(string)
 				if strings.TrimSpace(curTok) != token || strings.TrimSpace(curProto) != wantProto {
+					if eiv, hasEiv := m["edge_ip_version"]; hasEiv {
+						cfCfg["edge_ip_version"] = eiv
+					}
 					inbounds[i] = cfCfg
 					changed = true
 				}
@@ -480,8 +483,12 @@ func ensureEmbeddedNamedTunnelInbound(workDir, token, protocol string) {
 
 // buildGatewayHandler 构建网关分流路由
 func buildGatewayHandler(meta *CaddyMeta, workDir string) http.Handler {
-	// 复制元数据快照避免并发读写
+	// 复制元数据快照避免并发读写，并规范化路径避免前导斜杠导致 //wsargo 匹配失败
 	metaSnap := *meta
+	metaSnap.WsPath = strings.Trim(strings.TrimSpace(metaSnap.WsPath), "/")
+	metaSnap.SoutPath = strings.Trim(strings.TrimSpace(metaSnap.SoutPath), "/")
+	metaSnap.SubPath = strings.Trim(strings.TrimSpace(metaSnap.SubPath), "/")
+	metaSnap.SuiPath = strings.Trim(strings.TrimSpace(metaSnap.SuiPath), "/")
 
 	// 动态回源代理：实时解析本地 VLESS-Argo 动态端口（兼容 127.0.0.1:0）
 	resolveNodePort := func() int {

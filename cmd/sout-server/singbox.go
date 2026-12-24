@@ -1154,7 +1154,7 @@ func (sb *SingBox) InboundLinks(ids []int, publicHost string) ([]string, error) 
 }
 
 func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, uMap map[string]any, publicHost string, addrs []NodeAddrItem, explicitTag ...string) []string {
-	if listenPort == 0 {
+	if listenPort <= 0 && len(addrs) == 0 && !strings.Contains(strings.ToLower(tag), "argo") {
 		return nil
 	}
 
@@ -1442,6 +1442,9 @@ func (sb *SingBox) buildLinksForUser(proto, tag string, listenPort int, ibMap, u
 			} else {
 				connectPort = listenPort
 			}
+		}
+		if connectPort <= 0 {
+			continue
 		}
 
 		remark := baseRemark

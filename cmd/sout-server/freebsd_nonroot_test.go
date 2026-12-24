@@ -475,3 +475,41 @@ func TestGatewaySoutPathBackfillAndNamedTunnelTokenUpdate(t *testing.T) {
 		}
 	})
 }
+
+func TestArgoZeroListenPortLinkGenerationAndGatewayWsPathTrim(t *testing.T) {
+	sb := &SingBox{workDir: t.TempDir()}
+	ibMap := map[string]any{
+		"type":        "vless",
+		"tag":         "vless-argo-test",
+		"listen":      "127.0.0.1",
+		"listen_port": float64(0),
+		"transport": map[string]any{
+			"type":                   "ws",
+			"path":                   "/wsargo",
+			"headers":                map[string]any{"Host": "argo.example.com"},
+			"early_data_header_name": "Sec-WebSocket-Protocol",
+			"max_early_data":         float64(2560),
+		},
+	}
+	uMap := map[string]any{
+		"name": "admin",
+		"uuid": "11111111-2222-3333-4444-555555555555",
+	}
+	addrs := []NodeAddrItem{
+		{
+			Server:     "argo.example.com",
+			ServerPort: 443,
+			TLS: map[string]any{
+				"enabled":     true,
+				"server_name": "argo.example.com",
+			},
+		},
+	}
+	links := sb.buildLinksForUser("vless", "vless-argo-test", 0, ibMap, uMap, "1.2.3.4", addrs)
+	if len(links) != 1 {
+		t.Fatalf("expected 1 argo link when listenPort=0, got %d: %v", len(links), links)
+	}
+	if !strings.Contains(links[0], "@argo.example.com:443?") || !strings.Contains(links[0], "path=%2Fwsargo") {
+		t.Fatalf("unexpected argo link: %s", links[0])
+	}
+}
