@@ -24,7 +24,7 @@ import (
 )
 
 // version 由构建时通过 -ldflags 注入。
-var version = "v5.3.2"
+var version = "v5.4.0"
 
 var (
 	cgroupV2Path    = "/sys/fs/cgroup/memory.max"
