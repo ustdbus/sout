@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -162,9 +163,64 @@ func applyLowMemoryProtectionWithStop(limitBytes int64, stopCh <-chan struct{}) 
 	return true, memLimit, gcPercent, freeInterval
 }
 
+// parseEnvMemoryLimitMB 从环境变量 SOUT_MEM_LIMIT_MB 读取显式内存上限（单位 MB -> 字节）
+func parseEnvMemoryLimitMB() int64 {
+	raw := strings.TrimSpace(os.Getenv("SOUT_MEM_LIMIT_MB"))
+	if raw == "" {
+		return 0
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || mb <= 0 || mb > (1<<30) {
+		return 0
+	}
+	return mb * 1024 * 1024
+}
+
+// resolveLowMemoryProtection 结合 SOUT_MEM_LIMIT_MB、宿主机探测值与平台默认值，决定是否启用内存保护。
+// 返回 (shouldApply, effectiveSoftLimitBytes, gcPercent, freeInterval, reason)。
+func resolveLowMemoryProtection(goos string, envBytes, detectedBytes int64) (bool, int64, int, time.Duration, string) {
+	if envBytes > 0 {
+		if envBytes <= 80*1024*1024 {
+			return true, 45 * 1024 * 1024, 80, 300 * time.Second, "SOUT_MEM_LIMIT_MB (<=80MB 极低内存模式)"
+		}
+		if envBytes <= 160*1024*1024 {
+			return true, 80 * 1024 * 1024, 100, 120 * time.Second, "SOUT_MEM_LIMIT_MB (<=160MB 标准轻量模式)"
+		}
+		// 显式指定大于 160MB 的内存软上限（例如 256/320）：按用户指定值应用软限制
+		return true, envBytes, 100, 180 * time.Second, "SOUT_MEM_LIMIT_MB (自定义软上限)"
+	}
+
+	if detectedBytes > 0 {
+		return false, 0, 0, 0, ""
+	}
+
+	// FreeBSD 无 /proc/meminfo 与 cgroup：在未显式指定 SOUT_MEM_LIMIT_MB 时启用安全默认软上限（256MB）
+	if goos == "freebsd" {
+		return true, 256 * 1024 * 1024, 100, 180 * time.Second, "FreeBSD 默认低内存保护 (256MB 软上限)"
+	}
+	return false, 0, 0, 0, ""
+}
+
 // initLowMemoryProtection 初始化自适应极低内存保护与物理内存快速返还机制
 func initLowMemoryProtection() {
+	envBytes := parseEnvMemoryLimitMB()
 	limit := detectMemoryLimit()
+	if applied, softLimit, gcPct, interval, reason := resolveLowMemoryProtection(currentGOOS(), envBytes, limit); applied {
+		debug.SetMemoryLimit(softLimit)
+		debug.SetGCPercent(gcPct)
+		if interval > 0 {
+			go func() {
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				for range ticker.C {
+					debug.FreeOSMemory()
+				}
+			}()
+		}
+		log.Printf("[内存保护] 已启用 %s [SetMemoryLimit=%d MB, GOGC=%d, FreeOSMemory 周期=%v]",
+			reason, softLimit/(1024*1024), gcPct, interval)
+		return
+	}
 	applyLowMemoryProtectionWithStop(limit, nil)
 }
 
@@ -173,16 +229,61 @@ func main() {
 		runTool(os.Args[2:])
 		return
 	}
-	initLowMemoryProtection()
-	initLogCapture()
+
+	defaultNonRoot := currentGOOS() == "freebsd" || isTruthyEnv("SOUT_NON_ROOT")
+	defaultDir := defaultWorkDir()
+	defaultWebPort := 43322
+	if envWeb := strings.TrimSpace(os.Getenv("SOUT_WEB_PORT")); envWeb != "" {
+		if p, err := strconv.Atoi(envWeb); err == nil && p >= 0 && p <= 65535 {
+			defaultWebPort = p
+		}
+	} else if defaultNonRoot {
+		defaultWebPort = 0
+	}
+
 	var (
-		webPort  = flag.Int("web", 43322, "Web 管理端口")
-		maxSlots = flag.Int("max", 20, "最多同时运行的隧道数")
-		workDir  = flag.String("dir", "/var/lib/sout", "工作目录")
+		webPort      = flag.Int("web", defaultWebPort, "Web 管理端口（0 表示自动绑定 127.0.0.1:0 并将端口写入 web.port）")
+		webListen    = flag.String("web-listen", "", "Web 面板监听地址（如 127.0.0.1 或 0.0.0.0；留空沿用配置）")
+		maxSlots     = flag.Int("max", 20, "最多同时运行的隧道数")
+		workDir      = flag.String("dir", defaultDir, "工作目录（支持环境变量 SOUT_DIR；FreeBSD 非 root 默认 $HOME/sout）")
+		nonRootFlag  = flag.Bool("non-root", defaultNonRoot, "非 root 模式（跳过 root 检查并将全部数据落到 workDir；FreeBSD 默认启用）")
+		quickTunnel  = flag.Bool("quick-tunnel", isTruthyEnv("SOUT_QUICK_TUNNEL"), "启用内嵌 Cloudflare 快速临时隧道（免域名/免公网端口）")
+		tunnelToken  = flag.String("tunnel-token", "", "Cloudflare 固定隧道 Token（支持环境变量 SOUT_TUNNEL_TOKEN）")
+		tunnelDomain = flag.String("tunnel-domain", "", "Cloudflare 固定隧道域名（支持环境变量 SOUT_TUNNEL_DOMAIN）")
 	)
 	publicIP := flag.String("ip", "", "母机公网 IPv4，用于分享链接/SOCKS5 地址；留空则自动探测")
 	showVersion := flag.Bool("version", false, "显示版本后退出")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("sout", version)
+		return
+	}
+
+	initLowMemoryProtection()
+	initLogCapture()
+
+	dirExplicit := false
+	portExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "dir":
+			dirExplicit = true
+		case "web":
+			portExplicit = true
+		}
+	})
+
+	nonRoot := *nonRootFlag || currentGOOS() == "freebsd" || isTruthyEnv("SOUT_NON_ROOT")
+	if !dirExplicit && nonRoot && *workDir == linuxDefaultWorkDir {
+		homeDir, _ := os.UserHomeDir()
+		*workDir = defaultWorkDirFor(currentGOOS(), true, os.Getenv("SOUT_DIR"), homeDir)
+	}
+	if !portExplicit && nonRoot && os.Getenv("SOUT_WEB_PORT") == "" && *webPort == 43322 {
+		*webPort = 0
+	}
+
+	setRuntimeOptions(*workDir, nonRoot)
 
 	if *publicIP == "" {
 		*publicIP = os.Getenv("SOUT_PUBLIC_IP")
@@ -191,20 +292,15 @@ func main() {
 		}
 	}
 
-	if *showVersion {
-		fmt.Println("sout", version)
-		return
+	if !isNonRootMode() && os.Geteuid() != 0 {
+		log.Fatal("需要 root 权限（服务监听与状态管理）；如需在非 root 环境运行，请传 -non-root 或设置 SOUT_NON_ROOT=1")
 	}
 
-	if os.Geteuid() != 0 {
-		log.Fatal("需要 root 权限（服务监听与状态管理）")
-	}
-
-	// 自动平滑迁移历史工作目录
-	if *workDir == "/var/lib/sout" {
+	// 自动平滑迁移历史工作目录（仅限 Linux root 默认路径）
+	if !isNonRootMode() && *workDir == linuxDefaultWorkDir {
 		if _, err := os.Stat("/var/lib/fanout"); err == nil {
-			if _, err2 := os.Stat("/var/lib/sout"); os.IsNotExist(err2) {
-				_ = os.Rename("/var/lib/fanout", "/var/lib/sout")
+			if _, err2 := os.Stat(linuxDefaultWorkDir); os.IsNotExist(err2) {
+				_ = os.Rename("/var/lib/fanout", linuxDefaultWorkDir)
 			}
 		}
 	}
@@ -212,8 +308,64 @@ func main() {
 	if err := os.MkdirAll(*workDir, 0700); err != nil {
 		log.Fatalf("创建工作目录失败: %v", err)
 	}
+	if usesWorkDirSubpaths(*workDir) {
+		_ = os.MkdirAll(logRootDir(*workDir), 0700)
+	}
 	setPublicIPOverride(*publicIP)
 	go hostPublicIP() // 预热探测，别让首个请求阻塞
+
+	auth, created, err := NewAuth(*workDir)
+	if err != nil {
+		log.Fatalf("初始化访问口令失败: %v", err)
+	}
+	if created {
+		log.Printf("已生成访问口令，见 %s", filepath.Join(*workDir, "password"))
+	}
+
+	bpCreated, err := initBasePath(*workDir)
+	if err != nil {
+		log.Fatalf("初始化访问路径失败: %v", err)
+	}
+	if bpCreated {
+		log.Printf("已生成访问路径，见 %s", filepath.Join(*workDir, "basepath"))
+	}
+
+	if os.Getenv("SOUT_WEB_PORT") != "" {
+		portExplicit = true
+	}
+	webCfg, err := loadWebSettings(*workDir, *webPort, portExplicit)
+	if err != nil {
+		log.Fatalf("加载 Web 设置失败: %v", err)
+	}
+	listenOverride := strings.TrimSpace(*webListen)
+	if listenOverride == "" {
+		listenOverride = strings.TrimSpace(os.Getenv("SOUT_WEB_LISTEN"))
+	}
+	if listenOverride == "" {
+		listenOverride = strings.TrimSpace(os.Getenv("SOUT_LISTEN_ADDR"))
+	}
+	if listenOverride != "" {
+		if norm, nerr := normalizeListenAddr(listenOverride); nerr == nil && norm != webCfg.ListenAddr {
+			webCfg.ListenAddr = norm
+			webSettingsMu.Lock()
+			webSettingsCur = webCfg
+			webSettingsMu.Unlock()
+			_ = saveWebSettings()
+		}
+	}
+
+	// 若通过命令行或环境变量启用了快速临时隧道/固定隧道，自动初始化 gateway_meta.json
+	tok := strings.TrimSpace(*tunnelToken)
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("SOUT_TUNNEL_TOKEN"))
+	}
+	dom := strings.TrimSpace(*tunnelDomain)
+	if dom == "" {
+		dom = strings.TrimSpace(os.Getenv("SOUT_TUNNEL_DOMAIN"))
+	}
+	if *quickTunnel || tok != "" {
+		bootstrapGatewayConfig(*workDir, *quickTunnel, tok, dom)
+	}
 
 	// 立即拉起内置反代网关，接管隧道回源端口
 	InitGateway(*workDir)
@@ -269,6 +421,7 @@ func main() {
 			os.Exit(0)
 		}()
 		ShutdownGateway()
+		removePortFile(*workDir, "web.port")
 		mgr.Shutdown()
 		closePanel()
 		os.Exit(0)
@@ -330,43 +483,65 @@ func main() {
 	mux.HandleFunc("/sub", handleSub(mgr))
 	mux.HandleFunc("/sub/", handleSub(mgr))
 
-	auth, created, err := NewAuth(*workDir)
-	if err != nil {
-		log.Fatalf("初始化访问口令失败: %v", err)
-	}
-	if created {
-		log.Printf("已生成访问口令，见 %s", filepath.Join(*workDir, "password"))
-	}
-
-	bpCreated, err := initBasePath(*workDir)
-	if err != nil {
-		log.Fatalf("初始化访问路径失败: %v", err)
-	}
-	if bpCreated {
-		log.Printf("已生成访问路径，见 %s", filepath.Join(*workDir, "basepath"))
-	}
-
-	portExplicit := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "web" {
-			portExplicit = true
-		}
-	})
-	webCfg, err := loadWebSettings(*workDir, *webPort, portExplicit)
-	if err != nil {
-		log.Fatalf("加载 Web 设置失败: %v", err)
-	}
-
 	srv := newWebServer(StripBasePath(auth.Wrap(mux)))
 	mux.HandleFunc("/api/settings", apiSettings(auth, srv))
 	mux.HandleFunc("/api/update/check", apiUpdateCheck)
 	mux.HandleFunc("/api/update/status", apiUpdateStatus)
 	mux.HandleFunc("/api/update/apply", apiUpdateApply)
 
-	log.Printf("管理界面: %s://<本机IP>%s%s/", webCfg.schemeString(), webCfg.listenAddrString(), currentBasePath())
-	log.Printf("SOCKS5 端口在 %d-%d 之间随机分配", randPortMin, randPortMax)
+	log.Printf("管理界面: %s://<本机IP>%s%s/ (os=%s, non_root=%v, dir=%s)", webCfg.schemeString(), webCfg.effectiveListenAddr(), currentBasePath(), runtime.GOOS, isNonRootMode(), *workDir)
+	if isRestrictedPortEnv() {
+		log.Printf("动态端口模式已启用：本地监听支持 127.0.0.1:0 自动分配及权限拒绝自动回退")
+	} else {
+		log.Printf("SOCKS5 端口在 %d-%d 之间随机分配", randPortMin, randPortMax)
+	}
 	if err := srv.serve(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func bootstrapGatewayConfig(workDir string, quickTunnel bool, token, domain string) {
+	metaPath := filepath.Join(workDir, "gateway_meta.json")
+	var meta GatewayMeta
+	if data, err := os.ReadFile(metaPath); err == nil {
+		_ = json.Unmarshal(data, &meta)
+	}
+	bp := strings.Trim(currentBasePath(), "/")
+	if bp == "" {
+		bp = "sout"
+	}
+	meta.Enabled = true
+	meta.TunnelEngine = "sing-box"
+	if meta.SoutPath == "" {
+		meta.SoutPath = bp
+	}
+	if meta.SubPath == "" {
+		meta.SubPath = "sub-" + genRandHex(4)
+	}
+	if meta.WsPath == "" {
+		meta.WsPath = "wsargo"
+	}
+	if meta.Protocol == "" {
+		meta.Protocol = "quic"
+	}
+	if isRestrictedPortEnv() && meta.TunnelPort == 0 {
+		meta.TunnelPort = 0
+	} else if !isRestrictedPortEnv() && meta.TunnelPort <= 0 {
+		meta.TunnelPort = 8081
+	}
+
+	if token != "" {
+		meta.Mode = "named_tunnel"
+		meta.TunnelToken = token
+		if domain != "" {
+			meta.Domain = domain
+		}
+	} else if quickTunnel {
+		meta.Mode = "quick_tunnel"
+		meta.TunnelToken = ""
+	}
+	if out, err := json.MarshalIndent(meta, "", "  "); err == nil {
+		_ = atomicWriteFile(metaPath, out, 0600)
 	}
 }
 
@@ -660,6 +835,7 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"base_path":    currentBasePath(),
 			"port":         cfg.Port,
+			"actual_port":  srv.getActualPort(),
 			"listen_addr":  listen,
 			"panel_url":    cfg.PanelURL,
 			"ssl_enabled":  cfg.SSLEnabled,
@@ -679,9 +855,7 @@ func syncGatewayBasePath(dir, oldBP, newBP string) {
 	if newBP == "" {
 		return
 	}
-	if dir == "" {
-		dir = "/var/lib/sout"
-	}
+	dir = resolveWorkDir(dir)
 	cleanNew := strings.Trim(newBP, "/")
 	cleanOld := strings.Trim(oldBP, "/")
 
@@ -708,17 +882,48 @@ func syncGatewayBasePath(dir, oldBP, newBP string) {
 }
 
 func findSoutScript() string {
-	candidates := []string{
-		"/usr/local/bin/sout",
-		"/usr/local/bin/s",
-		"/etc/sout/s.sh",
+	var candidates []string
+	if envScript := strings.TrimSpace(os.Getenv("SOUT_SCRIPT_PATH")); envScript != "" {
+		candidates = append(candidates, envScript)
+	}
+	wd := getWorkDir()
+	if wd != "" {
+		candidates = append(candidates,
+			filepath.Join(wd, "sout.sh"),
+			filepath.Join(wd, "s.sh"),
+			filepath.Join(wd, "bin", "sout"),
+		)
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "sout.sh"),
+			filepath.Join(exeDir, "s.sh"),
+			filepath.Join(exeDir, "sout"),
+		)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".local", "bin", "sout"),
+			filepath.Join(home, "bin", "sout"),
+		)
+	}
+	if !isNonRootMode() {
+		candidates = append(candidates,
+			"/usr/local/bin/sout",
+			"/usr/local/bin/s",
+			"/etc/sout/s.sh",
+			"/usr/local/bin/f",
+			"/etc/sout/f.sh",
+		)
+	}
+	candidates = append(candidates,
+		"./sout.sh",
 		"./s.sh",
 		"s.sh",
-		"/usr/local/bin/f",
-		"/etc/sout/f.sh",
 		"./f.sh",
 		"f.sh",
-	}
+	)
 	for _, c := range candidates {
 		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
 			return c
@@ -855,6 +1060,12 @@ func apiTunnelHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 在非 root / FreeBSD 模式下直接走纯 Go 内嵌网关与 sing-cloudflared 编排，不依赖 root 权限的 s.sh
+	if isNonRootMode() || currentGOOS() == "freebsd" {
+		handleEmbeddedTunnelAction(w, req.Action, req.Domain, req.Token, req.Port, req.Protocol)
+		return
+	}
+
 	scriptPath := findSoutScript()
 	if scriptPath == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "未找到 sout 管理脚本 (/usr/local/bin/sout 或 s.sh)"})
@@ -972,6 +1183,160 @@ func apiTunnelHandler(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知 action: " + req.Action})
+	}
+}
+
+// handleEmbeddedTunnelAction 在非 root / FreeBSD 环境下纯 Go 原生管理网关与内嵌 Cloudflare 隧道（支持动态端口回源与热重载）
+func handleEmbeddedTunnelAction(w http.ResponseWriter, action, domain, token string, port int, protocol string) {
+	workDir := resolveWorkDir(currentBasePathDir())
+	metaPath := filepath.Join(workDir, "gateway_meta.json")
+
+	switch action {
+	case "restart":
+		ReloadGateway(workDir)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "内置网关与隧道已重新加载",
+			"status":  GetGatewayStatus(workDir),
+		})
+
+	case "delete":
+		_ = os.Remove(metaPath)
+		_ = os.Remove(filepath.Join(workDir, "quick_tunnel.domain"))
+		if sb, err := DetectSingBox(workDir); err == nil {
+			sb.mu.Lock()
+			if cfg, err := sb.loadConfig(); err == nil {
+				if inbs, ok := cfg["inbounds"].([]any); ok {
+					var filtered []any
+					for _, raw := range inbs {
+						if m, ok := raw.(map[string]any); ok {
+							t, _ := m["tag"].(string)
+							tp, _ := m["type"].(string)
+							if t == "cf-tunnel-in" || tp == "cloudflared" {
+								continue
+							}
+						}
+						filtered = append(filtered, raw)
+					}
+					cfg["inbounds"] = filtered
+					_ = sb.saveConfig(cfg)
+				}
+			}
+			sb.mu.Unlock()
+		}
+		ShutdownGateway()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "内置隧道已关闭",
+			"status":  GetGatewayStatus(workDir),
+		})
+
+	case "save":
+		if port < 0 || port > 65535 {
+			port = 0
+		}
+		domain = strings.TrimSpace(domain)
+		token = strings.TrimSpace(token)
+		protocol = normalizeTunnelProto(protocol, "quic")
+
+		var oldMeta GatewayMeta
+		if data, err := os.ReadFile(metaPath); err == nil {
+			_ = json.Unmarshal(data, &oldMeta)
+		}
+		if oldMeta.Enabled && oldMeta.TunnelToken != "" {
+			if token == "" || strings.Contains(token, "...") || strings.Contains(token, "***") || token == oldMeta.TunnelToken {
+				token = oldMeta.TunnelToken
+				if domain == "" {
+					domain = oldMeta.Domain
+				}
+			}
+		}
+
+		bp := strings.Trim(currentBasePath(), "/")
+		if bp == "" {
+			bp = oldMeta.SoutPath
+		}
+		if bp == "" {
+			bp = "sout"
+		}
+		subPath := oldMeta.SubPath
+		if subPath == "" {
+			subPath = "sub-" + genRandHex(4)
+		}
+		wsPath := oldMeta.WsPath
+		if wsPath == "" {
+			wsPath = "wsargo"
+		}
+		soutPort := getActualWebPort()
+		if soutPort <= 0 {
+			soutPort = oldMeta.SoutPort
+		}
+
+		meta := oldMeta
+		meta.Enabled = true
+		meta.TunnelEngine = "sing-box"
+		meta.TunnelPort = port
+		meta.SoutPort = soutPort
+		meta.SoutPath = bp
+		meta.SubPath = subPath
+		meta.WsPath = wsPath
+		meta.Protocol = protocol
+		if token != "" {
+			meta.Mode = "named_tunnel"
+			meta.TunnelToken = token
+			meta.Domain = domain
+		} else {
+			meta.Mode = "quick_tunnel"
+			meta.TunnelToken = ""
+			meta.Domain = ""
+		}
+
+		blob, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "序列化网关配置失败: " + err.Error()})
+			return
+		}
+		if err := atomicWriteFile(metaPath, blob, 0600); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存网关配置失败: " + err.Error()})
+			return
+		}
+
+		// 若配置了固定隧道 Token，热更新内嵌 sing-box 的 cf-tunnel-in 入站
+		if sb, err := DetectSingBox(workDir); err == nil {
+			sb.mu.Lock()
+			if cfg, err := sb.loadConfig(); err == nil {
+				inbs, _ := cfg["inbounds"].([]any)
+				var nextInbs []any
+				for _, raw := range inbs {
+					if m, ok := raw.(map[string]any); ok {
+						t, _ := m["tag"].(string)
+						tp, _ := m["type"].(string)
+						if t == "cf-tunnel-in" || tp == "cloudflared" {
+							continue
+						}
+					}
+					nextInbs = append(nextInbs, raw)
+				}
+				if token != "" {
+					if cfCfg := buildEmbeddedCloudflaredInboundConfig(token, protocol); cfCfg != nil {
+						nextInbs = append(nextInbs, cfCfg)
+					}
+				}
+				cfg["inbounds"] = nextInbs
+				_ = sb.saveConfig(cfg)
+			}
+			sb.mu.Unlock()
+		}
+
+		ReloadGateway(workDir)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "内置网关与隧道配置已热生效",
+			"status":  GetGatewayStatus(workDir),
+		})
+
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知 action: " + action})
 	}
 }
 
@@ -1478,8 +1843,9 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 			certFile := strings.TrimSpace(req.CertFile)
 			keyFile := strings.TrimSpace(req.KeyFile)
 			certType := strings.TrimSpace(req.CertType)
+			workDir := resolveWorkDir(currentBasePathDir())
 			if certType == "" {
-				if strings.Contains(certFile, "/home/ssc/") {
+				if isSelfSignedCertPath(certFile) {
 					certType = "self_signed"
 				} else {
 					certType = "acme"
@@ -1488,14 +1854,13 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 			isInsecure := (certType == "self_signed")
 			if certFile == "" || keyFile == "" {
 				if certType == "self_signed" {
-					certFile = filepath.Join("/home/ssc", certDomain, "fullchain.pem")
-					keyFile = filepath.Join("/home/ssc", certDomain, "privkey.pem")
+					certFile = filepath.Join(sscCertRootDir(workDir), certDomain, "fullchain.pem")
+					keyFile = filepath.Join(sscCertRootDir(workDir), certDomain, "privkey.pem")
 				} else {
-					certFile = filepath.Join("/home/acme", certDomain, "fullchain.pem")
-					keyFile = filepath.Join("/home/acme", certDomain, "privkey.pem")
+					certFile = filepath.Join(acmeCertRootDir(workDir), certDomain, "fullchain.pem")
+					keyFile = filepath.Join(acmeCertRootDir(workDir), certDomain, "privkey.pem")
 				}
 			}
-			workDir := currentBasePathDir()
 			_ = updateTuicHy2Cert(workDir, certDomain, certFile, keyFile, isInsecure)
 			req.TLSEnabled = true
 			req.SNI = certDomain
@@ -1530,25 +1895,26 @@ func apiNodeUpdate(m *Manager) http.HandlerFunc {
 
 			hasCertInput := rawCertDomain != "" || (certFile != "" && keyFile != "")
 			if hasCertInput {
+				workDir := resolveWorkDir(currentBasePathDir())
 				if certType == "" {
-					if strings.Contains(certFile, "/home/ssc/") {
+					if isSelfSignedCertPath(certFile) {
 						certType = "self_signed"
-					} else if strings.Contains(certFile, "/home/acme/") {
+					} else if isACMECertPath(certFile) {
 						certType = "acme"
 					}
 				}
 				if (certFile == "" || keyFile == "") && rawCertDomain != "" {
 					if certType == "self_signed" {
-						certFile = filepath.Join("/home/ssc", rawCertDomain, "fullchain.pem")
-						keyFile = filepath.Join("/home/ssc", rawCertDomain, "privkey.pem")
+						certFile = filepath.Join(sscCertRootDir(workDir), rawCertDomain, "fullchain.pem")
+						keyFile = filepath.Join(sscCertRootDir(workDir), rawCertDomain, "privkey.pem")
 					} else {
 						cf, kf := findLocalACMECertForDomain(rawCertDomain)
 						if cf != "" && kf != "" {
 							certFile = cf
 							keyFile = kf
 						} else {
-							certFile = filepath.Join("/home/acme", rawCertDomain, "fullchain.pem")
-							keyFile = filepath.Join("/home/acme", rawCertDomain, "privkey.pem")
+							certFile = filepath.Join(acmeCertRootDir(workDir), rawCertDomain, "fullchain.pem")
+							keyFile = filepath.Join(acmeCertRootDir(workDir), rawCertDomain, "privkey.pem")
 						}
 					}
 				}

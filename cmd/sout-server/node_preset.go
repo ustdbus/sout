@@ -33,10 +33,10 @@ func genX25519Keys() (string, string) {
 	return privStr, pubStr
 }
 
-// scanLocalACMECerts 扫描 /home/acme/ 下已有的有效证书
+// scanLocalACMECerts 扫描本地 ACME 证书目录（Linux root 为 /home/acme，非 root/FreeBSD 为 <workDir>/certs/acme）
 func scanLocalACMECerts() []map[string]string {
 	var list []map[string]string
-	acmeDir := "/home/acme"
+	acmeDir := acmeCertRootDir(getWorkDir())
 	entries, err := os.ReadDir(acmeDir)
 	if err != nil {
 		return list
@@ -94,7 +94,7 @@ func createSelfSignedCert(domain string) (string, string, error) {
 	if !isValidCertDomain(domain) {
 		return "", "", fmt.Errorf("无效的证书域名: %q", domain)
 	}
-	outDir := filepath.Join("/home/ssc", filepath.Base(domain))
+	outDir := filepath.Join(sscCertRootDir(getWorkDir()), filepath.Base(domain))
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return "", "", fmt.Errorf("创建证书目录失败: %w", err)
 	}
@@ -164,18 +164,27 @@ func findFreePort(preferred int) int {
 	return findFreePortExcluding(preferred, nil)
 }
 
-// findFreePortExcluding 寻找一个未被系统监听且不在 used 集合中的可用端口
+// findFreePortExcluding 寻找一个未被系统监听且不在 used 集合中的可用端口。
+// 若固定端口绑定受限，则回退通过 127.0.0.1:0 获取内核分配端口。
 func findFreePortExcluding(preferred int, used map[int]bool) int {
 	if preferred > 0 && preferred <= 65535 && !used[preferred] {
 		if l, err := net.Listen("tcp", fmt.Sprintf(":%d", preferred)); err == nil {
 			_ = l.Close()
 			return preferred
+		} else if isBindPermissionError(err) {
+			if l2, err2 := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", preferred)); err2 == nil {
+				_ = l2.Close()
+				return preferred
+			}
 		}
 	}
 	for i := 0; i < 64; i++ {
 		l, err := net.Listen("tcp", ":0")
 		if err != nil {
-			break
+			l, err = net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				break
+			}
 		}
 		p := l.Addr().(*net.TCPAddr).Port
 		_ = l.Close()
@@ -411,13 +420,13 @@ func normalizeCdnWSPath(raw string) string {
 	return p
 }
 
-// findLocalACMECertForDomain 在 /home/acme/<domain> 及 scanLocalACMECerts() 中查找本地 ACME 证书
+// findLocalACMECertForDomain 在本地 ACME 证书目录及 scanLocalACMECerts() 中查找本地 ACME 证书
 func findLocalACMECertForDomain(domain string) (string, string) {
 	domain = cleanPresetDomain(domain)
 	if domain == "" {
 		return "", ""
 	}
-	dirPath := filepath.Join("/home/acme", filepath.Base(domain))
+	dirPath := filepath.Join(acmeCertRootDir(getWorkDir()), filepath.Base(domain))
 	certCandidates := []string{
 		filepath.Join(dirPath, "fullchain.pem"),
 		filepath.Join(dirPath, "cert.crt"),
@@ -916,7 +925,16 @@ func apiNodeCreatePresetHandler(mgr *Manager) http.HandlerFunc {
 				}
 			}
 			if nodePort <= 0 {
-				nodePort = 2082
+				if isRestrictedPortEnv() {
+					// 非 root / FreeBSD 动态端口环境：使用 127.0.0.1:0 内核动态分配，网关按 ws_path 自动回源
+					nodePort = 0
+				} else {
+					nodePort = 2082
+				}
+			} else if isRestrictedPortEnv() && req.Port <= 0 {
+				if ok, err := portAvailableWithErr("127.0.0.1", nodePort); !ok && isBindPermissionError(err) {
+					nodePort = 0
+				}
 			}
 
 			wsPath := "/wsargo"
@@ -1687,17 +1705,7 @@ func bindSUIDefaultClient(sui *SUI) {
 // -----------------------------------------------------------------------------
 
 func getSingboxConfigFile(workDir string) string {
-	candidates := []string{
-		singboxConfigDefault,
-		filepath.Join(workDir, "singbox_config.json"),
-		"/usr/local/etc/sing-box/config.json",
-	}
-	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return singboxConfigDefault
+	return primarySingboxConfigPath(workDir)
 }
 
 func createSingBoxArgoNode(workDir, domain string, nodePort int, wsPath string) error {

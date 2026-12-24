@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,7 +184,11 @@ func (w *rotatingLogWriter) Write(p []byte) (int, error) {
 }
 
 // healDevStdStreams 修复旧版本曾将 /dev/stderr 或 /dev/stdout 误当作普通日志文件 Rename 为 .1 的问题。
+// 仅在 Linux root 环境下执行，避免 FreeBSD 或非 root 环境触碰 /dev 节点。
 func healDevStdStreams() {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		return
+	}
 	for _, item := range []struct {
 		path   string
 		target string
@@ -375,12 +380,30 @@ func readLastLinesFromFile(filePath string, lines int) string {
 	return strings.Join(allLines, "\n")
 }
 
+func canUseJournalctl() bool {
+	if currentGOOS() == "freebsd" || isNonRootMode() {
+		return false
+	}
+	return hasCmd("journalctl")
+}
+
+func isValidJournalOutput(out []byte) bool {
+	s := strings.TrimSpace(string(out))
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "-- No entries --") || strings.Contains(s, "-- Journal begins") && len(strings.Split(s, "\n")) <= 2 {
+		return false
+	}
+	return true
+}
+
 // fetchServiceLogs 通用取日志：先试 systemd journal，再回退到服务自己的日志文件。
-// journal 不可用（OpenRC 等）时文件是唯一来源，所以这里对两类后端都带上候选文件。
+// journal 不可用（FreeBSD / 非 root / OpenRC 等）时文件是唯一来源，所以这里对两类后端都带上候选文件。
 func fetchServiceLogs(unit string, lines int, files ...string) string {
-	if hasCmd("journalctl") {
+	if canUseJournalctl() {
 		cmd := exec.Command("journalctl", "-u", unit, "-n", strconv.Itoa(lines), "--no-pager")
-		if out, err := cmd.CombinedOutput(); err == nil && len(bytes.TrimSpace(out)) > 0 {
+		if out, err := cmd.CombinedOutput(); err == nil && isValidJournalOutput(out) {
 			return string(out)
 		}
 	}
@@ -406,39 +429,59 @@ func fetchLogsRaw(source string, lines int) string {
 		lines = 1000
 	}
 
+	workDir := getWorkDir()
+	logDir := logRootDir(workDir)
+
 	switch source {
 	case "tunnel", "cloudflared":
 		isSingboxTunnel := false
-		if b, err := os.ReadFile("/etc/sing-box/config.json"); err == nil && (strings.Contains(string(b), "\"cloudflared\"") || strings.Contains(string(b), "\"cf-tunnel-in\"")) {
-			isSingboxTunnel = true
-		} else if b, err := os.ReadFile(filepath.Join(currentBasePathDir(), "gateway_meta.json")); err == nil && strings.Contains(string(b), "\"tunnel_engine\": \"sing-box\"") {
-			isSingboxTunnel = true
+		for _, cfgCand := range singboxConfigCandidates(workDir) {
+			if b, err := os.ReadFile(cfgCand); err == nil && (strings.Contains(string(b), "\"cloudflared\"") || strings.Contains(string(b), "\"cf-tunnel-in\"")) {
+				isSingboxTunnel = true
+				break
+			}
+		}
+		if !isSingboxTunnel {
+			if b, err := os.ReadFile(filepath.Join(workDir, "gateway_meta.json")); err == nil && strings.Contains(string(b), "\"tunnel_engine\": \"sing-box\"") {
+				isSingboxTunnel = true
+			}
 		}
 
 		if isSingboxTunnel {
 			var sbLogs string
-			if hasCmd("journalctl") {
+			if canUseJournalctl() {
 				for _, unit := range []string{"sing-box", "s-ui"} {
 					cmd := exec.Command("journalctl", "-u", unit, "-n", strconv.Itoa(lines*2), "--no-pager")
-					if out, err := cmd.CombinedOutput(); err == nil && len(bytes.TrimSpace(out)) > 0 {
+					if out, err := cmd.CombinedOutput(); err == nil && isValidJournalOutput(out) {
 						sbLogs = string(out)
 						break
 					}
 				}
 			}
 			if sbLogs == "" {
-				for _, f := range []string{"/var/log/sing-box.log", "/var/log/sing-box/sing-box.log", "/var/log/sing-box.err", "/var/log/s-ui.log"} {
+				logCandidates := []string{
+					filepath.Join(workDir, "sout.log"),
+					filepath.Join(logDir, "sout.log"),
+					filepath.Join(logDir, "sing-box.log"),
+				}
+				if !usesWorkDirSubpaths(workDir) {
+					logCandidates = append(logCandidates, "/var/log/sing-box.log", "/var/log/sing-box/sing-box.log", "/var/log/sing-box.err", "/var/log/s-ui.log")
+				}
+				for _, f := range logCandidates {
 					if s := readLastLinesFromFile(f, lines*2); s != "" {
 						sbLogs = s
 						break
 					}
 				}
 			}
+			if sbLogs == "" {
+				sbLogs = globalLogBuffer.Get(lines * 2)
+			}
 			if sbLogs != "" {
 				var tunnelLines []string
 				for _, line := range strings.Split(sbLogs, "\n") {
 					lower := strings.ToLower(line)
-					if strings.Contains(lower, "cloudflared") || strings.Contains(lower, "cf-tunnel") || strings.Contains(lower, "tunnel") || strings.Contains(lower, "quic") || strings.Contains(lower, "ingress") {
+					if strings.Contains(lower, "cloudflared") || strings.Contains(lower, "cf-tunnel") || strings.Contains(lower, "quicktunnel") || strings.Contains(lower, "gateway") || strings.Contains(lower, "tunnel") || strings.Contains(lower, "quic") || strings.Contains(lower, "ingress") {
 						tunnelLines = append(tunnelLines, line)
 					}
 				}
@@ -456,18 +499,25 @@ func fetchLogsRaw(source string, lines int) string {
 			}
 		}
 
-		if hasCmd("journalctl") {
+		if canUseJournalctl() {
 			cmd := exec.Command("journalctl", "-u", "cloudflared", "-n", strconv.Itoa(lines), "--no-pager")
 			out, err := cmd.CombinedOutput()
-			if err == nil && len(bytes.TrimSpace(out)) > 0 {
+			if err == nil && isValidJournalOutput(out) {
 				return string(out)
 			}
 		}
 		candidates := []string{
-			"/var/log/cloudflared.err",
-			"/var/log/cloudflared.log",
-			"/var/log/cloudflared/cloudflared.log",
-			"/var/log/cloudflared/cloudflared.err",
+			filepath.Join(logDir, "cloudflared.err"),
+			filepath.Join(logDir, "cloudflared.log"),
+			filepath.Join(workDir, "cloudflared.log"),
+		}
+		if !usesWorkDirSubpaths(workDir) {
+			candidates = append(candidates,
+				"/var/log/cloudflared.err",
+				"/var/log/cloudflared.log",
+				"/var/log/cloudflared/cloudflared.log",
+				"/var/log/cloudflared/cloudflared.err",
+			)
 		}
 		for _, f := range candidates {
 			if s := readLastLinesFromFile(f, lines); s != "" {
@@ -479,25 +529,43 @@ func fetchLogsRaw(source string, lines int) string {
 	case "sui", "s-ui":
 		// s-ui 模式下内核由 s-ui 进程托管，连接日志都记在 s-ui 名下
 		return fetchServiceLogs("s-ui", lines,
+			filepath.Join(logDir, "s-ui.err"),
+			filepath.Join(logDir, "s-ui.log"),
 			"/var/log/s-ui.err",
 			"/var/log/s-ui.log",
 			"/usr/local/s-ui/logs/s-ui.log",
 		)
 
 	case "sing-box", "core":
-		// 纯内核模式：可直接查 sing-box 服务，或读它自己落盘的日志
-		return fetchServiceLogs("sing-box", lines,
-			"/var/log/sing-box/sing-box.log",
-			"/var/log/sing-box/sing-box.err",
-			"/var/log/sing-box.err",
-			"/var/log/sing-box.log",
-		)
+		// 纯内核模式：可直接查 sing-box 服务，或读它自己落盘的日志 / 内存缓冲
+		files := []string{
+			filepath.Join(workDir, "sout.log"),
+			filepath.Join(logDir, "sing-box.log"),
+			filepath.Join(logDir, "sing-box.err"),
+		}
+		if !usesWorkDirSubpaths(workDir) {
+			files = append(files,
+				"/var/log/sing-box/sing-box.log",
+				"/var/log/sing-box/sing-box.err",
+				"/var/log/sing-box.err",
+				"/var/log/sing-box.log",
+			)
+		}
+		return fetchServiceLogs("sing-box", lines, files...)
 
 	default: // "sout"
-		return fetchServiceLogs("sout", lines,
-			"/var/log/sout.err",
-			"/var/log/sout.log",
-		)
+		files := []string{
+			filepath.Join(workDir, "sout.log"),
+			filepath.Join(logDir, "sout.err"),
+			filepath.Join(logDir, "sout.log"),
+		}
+		if !usesWorkDirSubpaths(workDir) {
+			files = append(files,
+				"/var/log/sout.err",
+				"/var/log/sout.log",
+			)
+		}
+		return fetchServiceLogs("sout", lines, files...)
 	}
 }
 

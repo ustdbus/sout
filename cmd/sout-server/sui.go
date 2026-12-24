@@ -86,6 +86,9 @@ func lightSUIClient() *http.Client {
 
 
 func restartSUI() {
+	if currentGOOS() == "freebsd" || isNonRootMode() || os.Geteuid() != 0 {
+		return
+	}
 	if hasCmd("systemctl") && dirExists("/run/systemd/system") {
 		_ = exec.Command("systemctl", "restart", "s-ui").Run()
 	} else if hasCmd("rc-service") {
@@ -93,7 +96,7 @@ func restartSUI() {
 		_ = exec.Command("rc-service", "s-ui", "zap").Run()
 		time.Sleep(300 * time.Millisecond)
 		_ = exec.Command("rc-service", "s-ui", "start").Run()
-	} else {
+	} else if hasCmd("systemctl") {
 		_ = exec.Command("systemctl", "restart", "s-ui").Run()
 	}
 }
@@ -1951,9 +1954,7 @@ type branchBinding struct {
 }
 
 func branchBindingsPath(workDir string) string {
-	if workDir == "" {
-		workDir = "/var/lib/sout"
-	}
+	workDir = resolveWorkDir(workDir)
 	return filepath.Join(workDir, "sui_branch_bindings.json")
 }
 
@@ -1964,13 +1965,11 @@ func loadBranchBindings(workDir string) []branchBinding {
 }
 
 func loadBranchBindingsUnlocked(workDir string) []branchBinding {
+	workDir = resolveWorkDir(workDir)
 	p := branchBindingsPath(workDir)
 	blob, err := os.ReadFile(p)
 	if err != nil {
 		// 首次运行如果 sui 专属文件不存在，尝试从旧的通用 branch_bindings.json 迁移
-		if workDir == "" {
-			workDir = "/var/lib/sout"
-		}
 		legacyPath := filepath.Join(workDir, "branch_bindings.json")
 		if legacyBlob, err2 := os.ReadFile(legacyPath); err2 == nil {
 			var legacyList []branchBinding
@@ -4142,9 +4141,9 @@ func (s *SUI) NodeDetail(id int) (*NodeDetailInfo, error) {
 									}
 									if cp, ok := srv["certificate_path"].(string); ok && cp != "" {
 										certFile = cp
-										if strings.Contains(cp, "/home/ssc/") {
+										if isSelfSignedCertPath(cp) {
 											certType = "self_signed"
-										} else if strings.Contains(cp, "/home/acme/") {
+										} else if isACMECertPath(cp) {
 											certType = "acme"
 										} else {
 											certType = "custom"

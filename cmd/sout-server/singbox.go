@@ -82,9 +82,7 @@ func (sb *SingBox) saveRawInboundAddrs(m map[string][]map[string]any) {
 }
 
 func (sb *SingBox) branchBindingsPath() string {
-	if sb.workDir == "" {
-		sb.workDir = "/var/lib/sout"
-	}
+	sb.workDir = resolveWorkDir(sb.workDir)
 	return filepath.Join(sb.workDir, "singbox_branch_bindings.json")
 }
 
@@ -167,17 +165,8 @@ func (sb *SingBox) removeBranchBinding(templateID int, hostTag string, slot int)
 
 // DetectSingBox 探测并初始化单内嵌 sing-box 接管后端
 func DetectSingBox(workDir string) (*SingBox, error) {
-	if workDir == "" {
-		workDir = "/var/lib/sout"
-	}
-	// 检查常用路径
-	candidates := []string{
-		filepath.Join(workDir, "singbox_config.json"),
-		singboxConfigDefault,
-		"/usr/local/etc/sing-box/config.json",
-		filepath.Join(workDir, "sing-box", "config.json"),
-		"/etc/sing-box/config.json",
-	}
+	workDir = resolveWorkDir(workDir)
+	candidates := singboxConfigCandidates(workDir)
 
 	var foundPath string
 	for _, p := range candidates {
@@ -195,17 +184,19 @@ func DetectSingBox(workDir string) (*SingBox, error) {
 		}
 	}
 
-	if hasCmd("systemctl") && dirExists("/run/systemd/system") {
-		_ = exec.Command("systemctl", "stop", "sing-box").Run()
-		_ = exec.Command("systemctl", "disable", "sing-box").Run()
+	if currentGOOS() != "freebsd" && !isNonRootMode() && os.Geteuid() == 0 {
+		if hasCmd("systemctl") && dirExists("/run/systemd/system") {
+			_ = exec.Command("systemctl", "stop", "sing-box").Run()
+			_ = exec.Command("systemctl", "disable", "sing-box").Run()
+		}
+		if hasCmd("rc-service") {
+			_ = exec.Command("rc-service", "sing-box", "stop").Run()
+			_ = exec.Command("rc-update", "del", "sing-box", "default").Run()
+		}
+		// 彻底杀死任何残留的独立外部 sing-box 进程，避免占用端口
+		_ = exec.Command("pkill", "-9", "-f", "supervise-daemon.*sing-box").Run()
+		_ = exec.Command("pkill", "-9", "-f", "sing-box run").Run()
 	}
-	if hasCmd("rc-service") {
-		_ = exec.Command("rc-service", "sing-box", "stop").Run()
-		_ = exec.Command("rc-update", "del", "sing-box", "default").Run()
-	}
-	// 彻底杀死任何残留的独立外部 sing-box 进程，避免占用端口
-	_ = exec.Command("pkill", "-9", "-f", "supervise-daemon.*sing-box").Run()
-	_ = exec.Command("pkill", "-9", "-f", "sing-box run").Run()
 
 	eng := getEmbeddedEngine()
 	if eng == nil {
@@ -283,13 +274,20 @@ func (sb *SingBox) healCloudflareQuickTunnel(cfg map[string]any) bool {
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "sh", "-c", "journalctl -u cloudflared -b -n 50 --no-pager 2>/dev/null | grep -oE 'https://[a-zA-Z0-9-]+\\.trycloudflare\\.com' | tail -1 | sed 's|https://||' | tr -d ' \\r\\n'").Output()
-	if err != nil || len(out) == 0 {
-		return false
+	latestDomain := getActiveQuickTunnelDomain()
+	if latestDomain == "" && sb.workDir != "" {
+		if b, rerr := os.ReadFile(filepath.Join(sb.workDir, "quick_tunnel.domain")); rerr == nil {
+			latestDomain = strings.TrimSpace(string(b))
+		}
 	}
-	latestDomain := strings.TrimSpace(string(out))
+	if latestDomain == "" && canUseJournalctl() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "sh", "-c", "journalctl -u cloudflared -b -n 50 --no-pager 2>/dev/null | grep -oE 'https://[a-zA-Z0-9-]+\\.trycloudflare\\.com' | tail -1 | sed 's|https://||' | tr -d ' \\r\\n'").Output()
+		if err == nil && len(out) > 0 {
+			latestDomain = strings.TrimSpace(string(out))
+		}
+	}
 	if latestDomain == "" || latestDomain == oldDomain {
 		return false
 	}
@@ -657,12 +655,14 @@ func ensureSingBoxRouteRules(rules []any, endpointTags []string, activeInboundTa
 func (sb *SingBox) loadConfig() (map[string]any, error) {
 	data, err := os.ReadFile(sb.configPath)
 	if err != nil {
-		// 若工作目录中的主配置尚未生成，平滑读取旧的 /etc/sing-box/config.json
-		if oldData, err2 := os.ReadFile("/etc/sing-box/config.json"); err2 == nil {
-			var cfg map[string]any
-			if json.Unmarshal(oldData, &cfg) == nil {
-				_ = sb.saveConfig(cfg)
-				return cfg, nil
+		// 仅在 Linux root 默认模式下平滑读取旧的 /etc/sing-box/config.json
+		if !usesWorkDirSubpaths(sb.workDir) {
+			if oldData, err2 := os.ReadFile("/etc/sing-box/config.json"); err2 == nil {
+				var cfg map[string]any
+				if json.Unmarshal(oldData, &cfg) == nil {
+					_ = sb.saveConfig(cfg)
+					return cfg, nil
+				}
 			}
 		}
 		return nil, fmt.Errorf("读取 sing-box 配置失败: %w", err)
@@ -2985,9 +2985,9 @@ func (sb *SingBox) NodeDetail(id int) (*NodeDetailInfo, error) {
 	if tlsMap, ok := ibMap["tls"].(map[string]any); ok && tlsMap != nil {
 		if cp, ok := tlsMap["certificate_path"].(string); ok && cp != "" {
 			certFile = cp
-			if strings.Contains(cp, "/home/ssc/") {
+			if isSelfSignedCertPath(cp) {
 				certType = "self_signed"
-			} else if strings.Contains(cp, "/home/acme/") {
+			} else if isACMECertPath(cp) {
 				certType = "acme"
 			} else {
 				certType = "custom"

@@ -365,65 +365,93 @@ func (t *Tunnel) startSingBoxCustom() error {
 	tag := fmt.Sprintf("custom-out-%d", t.Slot)
 	obMap["tag"] = tag
 
-	inboundMap := map[string]any{
-		"type":        "socks",
-		"tag":         fmt.Sprintf("socks-in-%d", t.Slot),
-		"listen":      "127.0.0.1",
-		"listen_port": t.Port,
+	listenPort := t.Port
+	if listenPort < 0 {
+		listenPort = 0
 	}
-	if t.Cred.User != "" && t.Cred.Pass != "" {
-		inboundMap["users"] = []any{
-			map[string]any{
-				"username": t.Cred.User,
-				"password": t.Cred.Pass,
+
+	buildCustomBox := func(port int) (*sbox.Box, *int, error) {
+		var capturedPort int
+		inboundMap := map[string]any{
+			"type":        "socks",
+			"tag":         fmt.Sprintf("socks-in-%d", t.Slot),
+			"listen":      "127.0.0.1",
+			"listen_port": port,
+		}
+		if t.Cred.User != "" && t.Cred.Pass != "" {
+			inboundMap["users"] = []any{
+				map[string]any{
+					"username": t.Cred.User,
+					"password": t.Cred.Pass,
+				},
+			}
+		}
+
+		boxConfig := map[string]any{
+			"log": map[string]any{
+				"level": "warn",
+			},
+			"inbounds":  []any{inboundMap},
+			"outbounds": []any{obMap},
+			"route": map[string]any{
+				"rules": []any{
+					map[string]any{
+						"ip_cidr": []any{"255.255.255.255/32", "224.0.0.0/4", "ff00::/8"},
+						"action":  "reject",
+						"method":  "drop",
+					},
+				},
+				"final": tag,
 			},
 		}
+
+		ctx := newCustomSingBoxContextWithPortCapture(context.Background(), func(_ string, p int) {
+			if p > 0 {
+				capturedPort = p
+			}
+		})
+		var opt option.Options
+		blob, err := json.Marshal(boxConfig)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := SBJSON.UnmarshalContext(ctx, blob, &opt); err != nil {
+			return nil, nil, fmt.Errorf("配置转换失败: %w", err)
+		}
+		inst, err := sbox.New(sbox.Options{
+			Context: ctx,
+			Options: opt,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("创建 sing-box 失败: %w", err)
+		}
+		return inst, &capturedPort, nil
 	}
 
-	boxConfig := map[string]any{
-		"log": map[string]any{
-			"level": "warn",
-		},
-		"inbounds":  []any{inboundMap},
-		"outbounds": []any{obMap},
-		"route": map[string]any{
-			"rules": []any{
-				map[string]any{
-					"ip_cidr": []any{"255.255.255.255/32", "224.0.0.0/4", "ff00::/8"},
-					"action":  "reject",
-					"method":  "drop",
-				},
-			},
-			"final": tag,
-		},
-	}
-
-	ctx := newCustomSingBoxContext(context.Background())
-	var opt option.Options
-	blob, err := json.Marshal(boxConfig)
+	boxInstance, capturedPortPtr, err := buildCustomBox(listenPort)
 	if err != nil {
 		t.Status = "failed"
 		t.Err = err.Error()
 		return err
 	}
-	if err := SBJSON.UnmarshalContext(ctx, blob, &opt); err != nil {
-		t.Status = "failed"
-		t.Err = fmt.Sprintf("配置转换失败: %v", err)
-		return err
-	}
-
-	boxInstance, err := sbox.New(sbox.Options{
-		Context: ctx,
-		Options: opt,
-	})
-	if err != nil {
-		t.Status = "failed"
-		t.Err = fmt.Sprintf("创建 sing-box 失败: %v", err)
-		return err
-	}
 
 	if err := boxInstance.Start(); err != nil {
-		return fmt.Errorf("启动 sing-box 失败: %w", err)
+		if listenPort > 0 && isBindPermissionError(err) {
+			_ = boxInstance.Close()
+			if fbInst, fbPortPtr, fbErr := buildCustomBox(0); fbErr == nil {
+				if fbStartErr := fbInst.Start(); fbStartErr == nil {
+					boxInstance = fbInst
+					capturedPortPtr = fbPortPtr
+					err = nil
+				} else {
+					_ = fbInst.Close()
+					err = fbStartErr
+				}
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("启动 sing-box 失败: %w", err)
+		}
 	}
 
 	t.mu.Lock()
@@ -431,6 +459,9 @@ func (t *Tunnel) startSingBoxCustom() error {
 		_ = t.boxInstance.Close()
 	}
 	t.boxInstance = boxInstance
+	if capturedPortPtr != nil && *capturedPortPtr > 0 {
+		t.Port = *capturedPortPtr
+	}
 	t.mu.Unlock()
 
 	exitIP, err := t.waitExitIP(15 * time.Second)
@@ -460,12 +491,24 @@ func (t *Tunnel) startCustom() error {
 		return t.startSingBoxCustom()
 	}
 
-	addr := fmt.Sprintf("127.0.0.1:%d", t.Port)
-	l, err := net.Listen("tcp", addr)
+	port := t.Port
+	if port < 0 {
+		port = 0
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	l, err := net.Listen("tcp4", addr)
+	if err != nil && port > 0 && isBindPermissionError(err) {
+		l, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
 	if err != nil {
 		t.Status = "failed"
 		t.Err = fmt.Sprintf("监听端口 %d 失败: %v", t.Port, err)
 		return err
+	}
+	if tcpAddr, ok := l.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		t.mu.Lock()
+		t.Port = tcpAddr.Port
+		t.mu.Unlock()
 	}
 	t.listener = l
 

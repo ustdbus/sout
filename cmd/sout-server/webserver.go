@@ -14,16 +14,24 @@ import (
 
 type webServer struct {
 	handler http.Handler
+	workDir string
 
-	mu   sync.Mutex
-	ln   net.Listener
-	srv  *http.Server
-	addr string
-	tls  bool
+	mu         sync.Mutex
+	ln         net.Listener
+	srv        *http.Server
+	addr       string
+	actualPort int
+	tls        bool
 }
 
 func newWebServer(h http.Handler) *webServer {
-	return &webServer{handler: h}
+	return &webServer{handler: h, workDir: getWorkDir()}
+}
+
+func (s *webServer) getActualPort() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.actualPort
 }
 
 func newHTTPServerWithTimeouts(h http.Handler) *http.Server {
@@ -43,7 +51,7 @@ func (s *webServer) serve() error {
 }
 
 func (s *webServer) reload(cfg WebSettings) error {
-	addr := cfg.listenAddrString()
+	addr := cfg.effectiveListenAddr()
 
 	var tlsConfig *tls.Config
 	if cfg.SSLEnabled {
@@ -87,6 +95,10 @@ func (s *webServer) reload(cfg WebSettings) error {
 		}
 		break
 	}
+	if err != nil && isBindPermissionError(err) && isRestrictedPortEnv() && cfg.Port != 0 {
+		log.Printf("监听固定端口 %s 被系统权限策略拒绝 (%v)，自动回退至 127.0.0.1:0 动态端口", addr, err)
+		rawLn, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
 	if err != nil {
 		if oldLn != nil && s.addr != "" && s.addr != addr {
 			if rln, rerr := net.Listen("tcp", s.addr); rerr == nil {
@@ -100,6 +112,12 @@ func (s *webServer) reload(cfg WebSettings) error {
 		return fmt.Errorf("无法监听 %s: %w", addr, err)
 	}
 
+	boundAddr := rawLn.Addr().String()
+	actualPort := cfg.Port
+	if tcpAddr, ok := rawLn.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		actualPort = tcpAddr.Port
+	}
+
 	var ln net.Listener = rawLn
 	if tlsConfig != nil {
 		ln = tls.NewListener(rawLn, tlsConfig)
@@ -108,9 +126,19 @@ func (s *webServer) reload(cfg WebSettings) error {
 	srv := newHTTPServerWithTimeouts(s.handler)
 	s.srv = srv
 	s.ln = ln
-	s.addr = addr
+	s.addr = boundAddr
+	s.actualPort = actualPort
 	s.tls = cfg.SSLEnabled
+	workDir := s.workDir
 	s.mu.Unlock()
+
+	if actualPort > 0 {
+		setActualWebPort(actualPort)
+		if werr := writePortFile(workDir, "web.port", actualPort); werr != nil {
+			log.Printf("写入 web.port 失败: %v", werr)
+		}
+		notifyGatewayWebPort(workDir, actualPort)
+	}
 
 	scheme := "http"
 	if cfg.SSLEnabled {
@@ -119,11 +147,11 @@ func (s *webServer) reload(cfg WebSettings) error {
 
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Printf("%s 服务 %s 退出: %v", strings.ToUpper(scheme), addr, err)
+			log.Printf("%s 服务 %s 退出: %v", strings.ToUpper(scheme), boundAddr, err)
 		}
 	}()
 
-	log.Printf("已切换监听地址至 %s://%s", scheme, addr)
+	log.Printf("已切换监听地址至 %s://%s (实际端口: %d)", scheme, boundAddr, actualPort)
 	return nil
 }
 

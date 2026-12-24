@@ -44,6 +44,16 @@ type UpdateStatus struct {
 	URL       string `json:"url"`
 }
 
+// assetOS 把 runtime.GOOS 映射成 release 资产用的系统名。
+func assetOS() string {
+	return currentGOOS()
+}
+
+// releaseAssetName 按 <os>-<arch> 组装发布包文件名（例如 sout-linux-amd64.tar.gz / sout-freebsd-amd64.tar.gz）
+func releaseAssetName(goos, goarch string) string {
+	return fmt.Sprintf("sout-%s-%s.tar.gz", goos, goarch)
+}
+
 // goarch 把 runtime.GOARCH 映射成 release 资产用的名字。
 func assetArch() string {
 	switch runtime.GOARCH {
@@ -216,7 +226,7 @@ func runDetachedScriptUpdate(scriptPath string) {
 		sh = "sh"
 	}
 
-	cmdStr := fmt.Sprintf("(trap '' HUP TERM; exec %s %s update) >> %s 2>&1", sh, scriptPath, updLogPath)
+	cmdStr := fmt.Sprintf("(trap '' HUP TERM; exec %s %q update) >> %q 2>&1", sh, scriptPath, currentUpdateLogPath())
 	cmd := exec.Command("sh", "-c", cmdStr)
 	cmd.Env = append(os.Environ(), "SOUT_CALLED_FROM_WEB=1", "DEBIAN_FRONTEND=noninteractive")
 	setDetachedProcess(cmd)
@@ -229,16 +239,20 @@ func runDetachedScriptUpdate(scriptPath string) {
 	updLog("独立脱机更新脚本已拉起 (PID: %d)，脱壳交接完成", cmd.Process.Pid)
 }
 
-const updLogPath = "/var/log/sout-update.log"
+func currentUpdateLogPath() string {
+	p := updateLogFilePath(getWorkDir())
+	_ = os.MkdirAll(filepath.Dir(p), 0755)
+	return p
+}
 
 func updLogInit() {
-	if f, err := os.OpenFile(updLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
+	if f, err := os.OpenFile(currentUpdateLogPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
 		_ = f.Close()
 	}
 }
 
 func updLog(format string, args ...any) {
-	f, err := os.OpenFile(updLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(currentUpdateLogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return
 	}
@@ -303,8 +317,9 @@ func doApplyUpdate() error {
 		p.TargetVersion = rel.TagName
 	})
 
+	osName := assetOS()
 	arch := assetArch()
-	assetName := fmt.Sprintf("sout-linux-%s.tar.gz", arch)
+	assetName := releaseAssetName(osName, arch)
 	var assetURL, sumsURL string
 	for _, a := range rel.Assets {
 		switch a.Name {
@@ -315,7 +330,7 @@ func doApplyUpdate() error {
 		}
 	}
 	if assetURL == "" {
-		return fmt.Errorf("最新版里找不到适配 %s 的包", arch)
+		return fmt.Errorf("最新版里找不到适配 %s/%s 的包 (%s)", osName, arch, assetName)
 	}
 
 	tmp, err := os.MkdirTemp("", "fanout-update-")
@@ -372,19 +387,23 @@ func doApplyUpdate() error {
 		p.Message = "正在原子替换二进制程序..."
 	})
 
-	// 终端管理脚本(/usr/local/bin/sout)同步替换；失败不影响二进制主流程
+	// 终端管理脚本同步替换；失败不影响二进制主流程
 	if hasNewScript {
-		if fi, e := os.Stat(newScript); e == nil {
-			updLog("准备替换终端管理脚本: %s (%d 字节)", newScript, fi.Size())
+		targetScript := "/usr/local/bin/sout"
+		if isNonRootMode() || currentGOOS() == "freebsd" {
+			targetScript = filepath.Join(getWorkDir(), "s.sh")
 		}
-		_ = copyFileMode("/usr/local/bin/sout", "/usr/local/bin/sout.prev", 0755)
-		if err := copyFileMode(newScript, "/usr/local/bin/sout", 0755); err != nil {
+		if fi, e := os.Stat(newScript); e == nil {
+			updLog("准备替换终端管理脚本: %s (%d 字节) -> %s", newScript, fi.Size(), targetScript)
+		}
+		_ = copyFileMode(targetScript, targetScript+".prev", 0755)
+		if err := copyFileMode(newScript, targetScript, 0755); err != nil {
 			updLog("管理脚本替换失败: %v", err)
 			setUpdateProgress(func(p *UpdateProgress) {
 				p.Message = "管理脚本更新失败（二进制仍会更新）: " + err.Error()
 			})
 		} else {
-			updLog("终端管理脚本已替换为 /usr/local/bin/sout")
+			updLog("终端管理脚本已替换为 %s", targetScript)
 		}
 	} else {
 		updLog("安装包内未找到 s.sh 或 f.sh，跳过管理脚本更新")
@@ -619,31 +638,39 @@ func copyFileMode(src, dst string, mode os.FileMode) error {
 }
 
 // restartSelf 通过 init 系统重启 sout 服务，拉起刚替换的新二进制。
-// systemd / openrc 各一套；都不可用时退回直接自我 exec。
+// systemd / openrc 各一套；FreeBSD 或非 root 无 init 系统时，若有本地 sout.sh 则交由其重启，否则静默提示。
 func restartSelf() {
-	if hasCmd("systemctl") && dirExists("/run/systemd/system") {
-		if exec.Command("systemctl", "is-active", "sout").Run() == nil {
-		cmd := exec.Command("systemctl", "restart", "sout")
-		setDetachedProcess(cmd)
-		_ = cmd.Start()
+	if currentGOOS() != "freebsd" && !isNonRootMode() && os.Geteuid() == 0 {
+		if hasCmd("systemctl") && dirExists("/run/systemd/system") {
+			if exec.Command("systemctl", "is-active", "sout").Run() == nil {
+				cmd := exec.Command("systemctl", "restart", "sout")
+				setDetachedProcess(cmd)
+				_ = cmd.Start()
+				return
+			}
+			_ = exec.Command("systemctl", "restart", "fanout").Start()
 			return
 		}
-		_ = exec.Command("systemctl", "restart", "fanout").Start()
-		return
-	}
-	if hasCmd("rc-service") {
-		svc := "sout"
-		if exec.Command("rc-service", "sout", "status").Run() != nil && exec.Command("rc-service", "fanout", "status").Run() == nil {
-			svc = "fanout"
+		if hasCmd("rc-service") {
+			svc := "sout"
+			if exec.Command("rc-service", "sout", "status").Run() != nil && exec.Command("rc-service", "fanout", "status").Run() == nil {
+				svc = "fanout"
+			}
+			// 必须通过独立后台子进程延迟重启，确保旧进程彻底退出后再拉起新版本
+			cmd := exec.Command("sh", "-c", fmt.Sprintf("sleep 1 && (rc-service %s restart || (rc-service %s stop 2>/dev/null; sleep 0.5; pkill -9 -x sout-server 2>/dev/null; rc-service %s zap 2>/dev/null; rc-service %s start))", svc, svc, svc, svc))
+			setDetachedProcess(cmd)
+			_ = cmd.Start()
+			return
 		}
-		// 必须通过独立后台子进程延迟重启，确保旧进程彻底退出后再拉起新版本
-		cmd := exec.Command("sh", "-c", fmt.Sprintf("sleep 1 && (rc-service %s restart || (rc-service %s stop 2>/dev/null; sleep 0.5; pkill -9 -x sout-server 2>/dev/null; rc-service %s zap 2>/dev/null; rc-service %s start))", svc, svc, svc, svc))
+	}
+	// FreeBSD / 非 root 模式：优先委托 <workDir>/sout.sh restart 脱离重启
+	if localScript := filepath.Join(getWorkDir(), "sout.sh"); fileExists(localScript) {
+		cmd := exec.Command("sh", "-c", fmt.Sprintf("sleep 1 && sh %q restart", localScript))
 		setDetachedProcess(cmd)
 		_ = cmd.Start()
 		return
 	}
-	// 没有 init 系统托管：直接退出，让外部守护（若有）拉起；
-	// 没有守护就只能等下次手动启动。日志留个痕。
+	// 没有 init 系统托管：打印提示，等待外部守护或手动重启。
 	fmt.Println("sout: 已替换二进制，但未检测到 systemd/openrc，请手动重启服务")
 }
 

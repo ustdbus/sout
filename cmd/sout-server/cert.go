@@ -496,7 +496,11 @@ func RenewAllCerts(workDir string) error {
 
 // triggerServiceReload 证书更新后自动热重载或平滑重启服务
 func triggerServiceReload() {
-	if _, err := exec.LookPath("systemctl"); err == nil {
+	if currentGOOS() == "freebsd" || isNonRootMode() || os.Geteuid() != 0 {
+		ReloadGateway(getWorkDir())
+		return
+	}
+	if _, err := exec.LookPath("systemctl"); err == nil && dirExists("/run/systemd/system") {
 		_ = exec.Command("systemctl", "restart", "sout").Run()
 		_ = exec.Command("systemctl", "restart", "s-ui").Run()
 	} else if _, err := exec.LookPath("rc-service"); err == nil {
@@ -533,13 +537,14 @@ type CertViewItem struct {
 	IsValid   bool     `json:"is_valid"`
 }
 
-// GetAllCerts 收集 /home/acme 与 /home/ssc 下的所有证书
+// GetAllCerts 收集 ACME 与自签证书目录下的所有证书
 func GetAllCerts() []CertViewItem {
 	var res []CertViewItem
 	seen := make(map[string]bool)
+	wd := getWorkDir()
 
-	// 1. 扫描 /home/acme (Let's Encrypt / Cloudflare DNS 证书)
-	acmeDir := "/home/acme"
+	// 1. 扫描 ACME 证书目录 (Let's Encrypt / Cloudflare DNS 证书)
+	acmeDir := acmeCertRootDir(wd)
 	if entries, err := os.ReadDir(acmeDir); err == nil {
 		for _, entry := range entries {
 			if !entry.IsDir() {
@@ -601,8 +606,8 @@ func GetAllCerts() []CertViewItem {
 		}
 	}
 
-	// 2. 扫描 /home/ssc (自签证书)
-	sscDir := "/home/ssc"
+	// 2. 扫描自签证书目录
+	sscDir := sscCertRootDir(wd)
 	if entries, err := os.ReadDir(sscDir); err == nil {
 		for _, entry := range entries {
 			if !entry.IsDir() {
@@ -696,7 +701,7 @@ func apiCertApplyHandler(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cloudflare API Token 不能为空"})
 			return
 		}
-		certDir := filepath.Join("/home/acme", domain)
+		certDir := filepath.Join(acmeCertRootDir(workDir), domain)
 		if err := IssueCFCert(domain, token, certDir, workDir, req.Force); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "申请证书失败: " + err.Error()})
 			return
@@ -750,11 +755,12 @@ func apiCertDeleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	workDir := resolveWorkDir(currentBasePathDir())
 	targetDir := ""
 	if req.Type == "self_signed" {
-		targetDir = filepath.Join("/home/ssc", filepath.Base(domain))
+		targetDir = filepath.Join(sscCertRootDir(workDir), filepath.Base(domain))
 	} else {
-		targetDir = filepath.Join("/home/acme", filepath.Base(domain))
+		targetDir = filepath.Join(acmeCertRootDir(workDir), filepath.Base(domain))
 	}
 
 	if targetDir != "" {
@@ -765,7 +771,6 @@ func apiCertDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	cleanupDeletedCertTLS(domain, targetDir)
 
 	// 从 cf_ssl_domains.json 移除
-	workDir := currentBasePathDir()
 	metaFile := filepath.Join(workDir, "cf_ssl_domains.json")
 	if data, err := os.ReadFile(metaFile); err == nil {
 		var domains map[string]CFDomainEntry

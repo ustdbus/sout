@@ -27,6 +27,9 @@ jobs:
           - goos: linux
             goarch: arm64
             pkg_name: sout-linux-arm64
+          - goos: freebsd
+            goarch: amd64
+            pkg_name: sout-freebsd-amd64
 
     steps:
       - name: Checkout Code
@@ -54,9 +57,14 @@ jobs:
           go mod download
           mkdir -p dist/${{ matrix.pkg_name }}
           go build -trimpath -tags "with_gvisor with_quic with_utls with_wireguard with_cloudflared netgo osusergo" -ldflags "-s -w -X main.version=${TAG}" -o dist/${{ matrix.pkg_name }}/sout-server ./cmd/sout-server
-          cp s.sh dist/${{ matrix.pkg_name }}/
-          cp sout.service dist/${{ matrix.pkg_name }}/
-          tar --owner=0 --group=0 -czf ${{ matrix.pkg_name }}.tar.gz -C dist/${{ matrix.pkg_name }} sout-server s.sh sout.service
+          if [ "${{ matrix.goos }}" = "freebsd" ]; then
+            cp install-freebsd.sh dist/${{ matrix.pkg_name }}/
+            tar --owner=0 --group=0 -czf ${{ matrix.pkg_name }}.tar.gz -C dist/${{ matrix.pkg_name }} sout-server install-freebsd.sh
+          else
+            cp s.sh dist/${{ matrix.pkg_name }}/
+            cp sout.service dist/${{ matrix.pkg_name }}/
+            tar --owner=0 --group=0 -czf ${{ matrix.pkg_name }}.tar.gz -C dist/${{ matrix.pkg_name }} sout-server s.sh sout.service
+          fi
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
@@ -82,7 +90,7 @@ jobs:
       - name: Generate Checksums
         run: |
           cd release_assets
-          sha256sum sout-linux-*.tar.gz > checksums.txt
+          sha256sum sout-*.tar.gz > checksums.txt
 
       - name: Determine Tag
         id: tag_info
@@ -103,6 +111,7 @@ jobs:
           files: |
             release_assets/sout-linux-amd64.tar.gz
             release_assets/sout-linux-arm64.tar.gz
+            release_assets/sout-freebsd-amd64.tar.gz
             release_assets/checksums.txt
           draft: false
           prerelease: false

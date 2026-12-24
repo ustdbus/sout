@@ -48,12 +48,20 @@ import (
 
 // newCustomSingBoxContext 创建完备的 sing-box 上下文，按需注册所有主流科学上网出站与入站协议
 func newCustomSingBoxContext(parentCtx context.Context) context.Context {
+	return newCustomSingBoxContextWithPortCapture(parentCtx, nil)
+}
+
+func newCustomSingBoxContextWithPortCapture(parentCtx context.Context, onPort func(tag string, port int)) context.Context {
 	inboundRegistry := sbinbound.NewRegistry()
 	outboundRegistry := sboutbound.NewRegistry()
 	endpointRegistry := sbendpoint.NewRegistry()
 	dnsRegistry := sbdns.NewTransportRegistry()
 
-	socks.RegisterInbound(inboundRegistry)
+	if onPort != nil {
+		registerPortCapturingSOCKSInbound(inboundRegistry, onPort)
+	} else {
+		socks.RegisterInbound(inboundRegistry)
+	}
 
 	direct.RegisterOutbound(outboundRegistry)
 	socks.RegisterOutbound(outboundRegistry)
@@ -1823,14 +1831,6 @@ func ProbeAnyNode(node *CustomNode, timeout time.Duration) (exitIP string, ping 
 		return "", 0, "", "", fmt.Errorf("解析节点出站配置失败: %w", err)
 	}
 
-	// 动态申请一个可用的随机临时端口
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return "", 0, "", "", fmt.Errorf("分配临时测试端口失败: %w", err)
-	}
-	testPort := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
-
 	testTag := "probe-out"
 	obMap["tag"] = testTag
 
@@ -1843,7 +1843,7 @@ func ProbeAnyNode(node *CustomNode, timeout time.Duration) (exitIP string, ping 
 				"type":        "socks",
 				"tag":         "probe-in",
 				"listen":      "127.0.0.1",
-				"listen_port": testPort,
+				"listen_port": 0,
 			},
 		},
 		"outbounds": []any{
@@ -1854,7 +1854,12 @@ func ProbeAnyNode(node *CustomNode, timeout time.Duration) (exitIP string, ping 
 		},
 	}
 
-	ctx := newCustomSingBoxContext(context.Background())
+	var testPort int
+	ctx := newCustomSingBoxContextWithPortCapture(context.Background(), func(_ string, p int) {
+		if p > 0 {
+			testPort = p
+		}
+	})
 	var opt option.Options
 	blob, err := json.Marshal(boxConfig)
 	if err != nil {
@@ -1876,6 +1881,10 @@ func ProbeAnyNode(node *CustomNode, timeout time.Duration) (exitIP string, ping 
 		return "", 0, "", "", fmt.Errorf("启动 sing-box 测试实例失败: %w", err)
 	}
 	defer boxInstance.Close()
+
+	if testPort <= 0 {
+		return "", 0, "", "", fmt.Errorf("未获取到 sing-box 测试实例监听端口")
+	}
 
 	proxyURL, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", testPort))
 	client := &http.Client{

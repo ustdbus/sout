@@ -48,7 +48,7 @@ func loadWebSettings(dir string, defaultPort int, portExplicit bool) (WebSetting
 	if err := json.Unmarshal(blob, &s); err != nil {
 		return s, err
 	}
-	if s.Port == 0 {
+	if s.Port == 0 && !isRestrictedPortEnv() {
 		s.Port = defaultPort
 	}
 	s.ListenAddr, _ = normalizeListenAddr(s.ListenAddr)
@@ -98,6 +98,9 @@ func normalizeListenAddr(addr string) (string, error) {
 }
 
 func validatePort(p int) error {
+	if p == 0 && isRestrictedPortEnv() {
+		return nil
+	}
 	if p < 1 || p > 65535 {
 		return fmt.Errorf("端口必须在 1-65535 之间")
 	}
@@ -106,6 +109,15 @@ func validatePort(p int) error {
 
 func (s WebSettings) listenAddrString() string {
 	return net.JoinHostPort(s.ListenAddr, strconv.Itoa(s.Port))
+}
+
+// effectiveListenAddr 返回实际用于 net.Listen 的地址。
+// 当 Port == 0（内核动态分配临时端口）且未显式指定监听地址时，默认仅绑定 127.0.0.1:0 避免随机端口暴露到公网。
+func (s WebSettings) effectiveListenAddr() string {
+	if s.Port == 0 && strings.TrimSpace(s.ListenAddr) == "" {
+		return "127.0.0.1:0"
+	}
+	return s.listenAddrString()
 }
 
 func (s WebSettings) schemeString() string {

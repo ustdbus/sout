@@ -1,5 +1,31 @@
 #!/usr/bin/env bash
 set -e
+
+# FreeBSD 非 root 环境自动路由至专用安装脚本，不影响任何 Linux 流程
+if [[ "$(uname -s 2>/dev/null)" == "FreeBSD" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || pwd)"
+  if [[ -f "${SCRIPT_DIR}/install-freebsd.sh" ]]; then
+    exec sh "${SCRIPT_DIR}/install-freebsd.sh" "$@"
+  fi
+  _repo="${REPO:-ustdbus/sout}"
+  _tmp_script="$(mktemp "${TMPDIR:-/tmp}/install-freebsd.XXXXXX")"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "https://raw.githubusercontent.com/${_repo}/main/install-freebsd.sh" -o "$_tmp_script"
+  elif command -v fetch >/dev/null 2>&1; then
+    fetch -q -o "$_tmp_script" "https://raw.githubusercontent.com/${_repo}/main/install-freebsd.sh"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$_tmp_script" "https://raw.githubusercontent.com/${_repo}/main/install-freebsd.sh"
+  else
+    echo "错误: 未找到 curl / fetch / wget，无法下载 install-freebsd.sh" >&2
+    rm -f "$_tmp_script"
+    exit 1
+  fi
+  _rc=0
+  sh "$_tmp_script" "$@" || _rc=$?
+  rm -f "$_tmp_script"
+  exit "$_rc"
+fi
+
 mkdir -p /var/tmp && export TMPDIR=/var/tmp
 
 REPO="${REPO:-ustdbus/sout}"

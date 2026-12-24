@@ -235,9 +235,10 @@ func panelModeFile(dir string) string { return filepath.Join(dir, "panel_mode") 
 // 所以这里只重置缓存，不再接收 mode 参数（原 -panel 参数已随之移除）。
 func configurePanel(workDir string) {
 	panelState.mu.Lock()
-	defer panelState.mu.Unlock()
 	panelState.workDir = workDir
 	panelState.current = nil
+	panelState.mu.Unlock()
+	setPanelWorkDir(workDir)
 }
 
 func savePanelMode(dir, mode string) error {

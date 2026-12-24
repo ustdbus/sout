@@ -492,8 +492,8 @@ func toolSUICleanup(args []string) {
 }
 
 func toolSingboxCleanCF(args []string) {
-	cfgPath := "/etc/sing-box/config.json"
-	if len(args) > 0 {
+	cfgPath := primarySingboxConfigPath(getWorkDir())
+	if len(args) > 0 && args[0] != "" {
 		cfgPath = args[0]
 	}
 	data, err := os.ReadFile(cfgPath)
@@ -1266,8 +1266,8 @@ func runPureGoSQLiteJSON(dbPath string, query string) ([]byte, error) {
 }
 
 func toolSingboxParsePorts(args []string) {
-	cfgPath := "/etc/sing-box/config.json"
-	if len(args) > 0 {
+	cfgPath := primarySingboxConfigPath(getWorkDir())
+	if len(args) > 0 && args[0] != "" {
 		cfgPath = args[0]
 	}
 	data, err := os.ReadFile(cfgPath)
@@ -1314,7 +1314,7 @@ func toolSingboxParsePorts(args []string) {
 }
 
 func toolSingboxParseTuicHy2(args []string) {
-	cfgPath := "/etc/sing-box/config.json"
+	cfgPath := primarySingboxConfigPath(getWorkDir())
 	if len(args) > 0 && args[0] != "" {
 		cfgPath = args[0]
 	}
@@ -1384,7 +1384,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 		cfgPath = args[0]
 	}
 	if cfgPath == "" {
-		cfgPath = "/etc/sing-box/config.json"
+		cfgPath = primarySingboxConfigPath(getWorkDir())
 	}
 
 	tuicP, _ := strconv.Atoi(os.Getenv("TUIC_PORT"))
@@ -1534,7 +1534,7 @@ func toolSingboxApplyTuicHy2(args []string) {
 
 	workDir := os.Getenv("WORK_DIR")
 	if workDir == "" {
-		workDir = "/var/lib/sout"
+		workDir = getWorkDir()
 	}
 	addrsPath := filepath.Join(workDir, "singbox_inbound_addrs.json")
 	var addrsData map[string]any
@@ -2548,7 +2548,7 @@ func toolSUIInitBaseNodes(args []string) {
 			})
 		}
 		var v6Host string
-		if d, err := os.ReadFile("/var/lib/sout/host_ipv6"); err == nil {
+		if d, err := os.ReadFile(filepath.Join(getWorkDir(), "host_ipv6")); err == nil {
 			v6Host = strings.TrimSpace(string(d))
 		}
 		if v6Host != "" && v6Host != "127.0.0.1" {
@@ -2695,7 +2695,8 @@ func toolSUIInitBaseNodes(args []string) {
 		})
 	} else {
 		// 纯 sing-box 内核模式
-		sbConf := "/etc/sing-box/config.json"
+		workDir := getWorkDir()
+		sbConf := primarySingboxConfigPath(workDir)
 		var conf map[string]any
 		if data, err := os.ReadFile(sbConf); err == nil {
 			_ = json.Unmarshal(data, &conf)
@@ -2782,7 +2783,7 @@ func toolSUIInitBaseNodes(args []string) {
 
 		// 同步写盘 singbox_inbound_addrs.json
 		addrsMap := make(map[string][]map[string]any)
-		addrsFile := "/var/lib/sout/singbox_inbound_addrs.json"
+		addrsFile := filepath.Join(workDir, "singbox_inbound_addrs.json")
 		if data, err := os.ReadFile(addrsFile); err == nil {
 			_ = json.Unmarshal(data, &addrsMap)
 		}
@@ -2829,7 +2830,7 @@ func toolSUIInitBaseNodes(args []string) {
 			})
 		}
 		var v6Host string
-		if d, err := os.ReadFile("/var/lib/sout/host_ipv6"); err == nil {
+		if d, err := os.ReadFile(filepath.Join(getWorkDir(), "host_ipv6")); err == nil {
 			v6Host = strings.TrimSpace(string(d))
 		}
 		if v6Host != "" && v6Host != "127.0.0.1" {
@@ -2858,7 +2859,7 @@ func toolSUIInitBaseNodes(args []string) {
 	}
 
 	metaVars := fmt.Sprintf("node_port=%d\nws_path=%s\nreality_port=%d\n", nodePort, strings.Trim(wsPath, "/"), realityPort)
-	_ = atomicWriteFile("/var/lib/sout/.gateway_meta_vars", []byte(metaVars), 0600)
+	_ = atomicWriteFile(filepath.Join(getWorkDir(), ".gateway_meta_vars"), []byte(metaVars), 0600)
 	if onlyReality {
 		fmt.Printf("  [✓] 直连 VLESS-Reality 节点已成功创建就绪 (Port: %d)！\n", realityPort)
 	} else {
@@ -2877,15 +2878,15 @@ func toolCFCertApply(args []string) {
 	if len(args) > 2 && (args[2] == "true" || args[2] == "1") {
 		force = true
 	}
-	certDir := fmt.Sprintf("/home/acme/%s", domain)
-	if len(args) > 3 && args[3] != "" {
-		certDir = args[3]
-	}
-	workDir := "/var/lib/sout"
+	workDir := getWorkDir()
 	if len(args) > 4 && args[4] != "" {
 		workDir = args[4]
 	} else if os.Getenv("WORK_DIR") != "" {
 		workDir = os.Getenv("WORK_DIR")
+	}
+	certDir := filepath.Join(acmeCertRootDir(workDir), domain)
+	if len(args) > 3 && args[3] != "" {
+		certDir = args[3]
 	}
 
 	if err := IssueCFCert(domain, token, certDir, workDir, force); err != nil {
@@ -2913,7 +2914,7 @@ func toolCertInfo(args []string) {
 }
 
 func toolCertRenewAll(args []string) {
-	workDir := "/var/lib/sout"
+	workDir := getWorkDir()
 	if len(args) > 0 && args[0] != "" {
 		workDir = args[0]
 	} else if os.Getenv("WORK_DIR") != "" {

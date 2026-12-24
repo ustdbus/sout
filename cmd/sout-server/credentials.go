@@ -43,10 +43,7 @@ func InitCredentials(workDir string) {
 func credentialsFilePath() string {
 	dir := credWorkDir
 	if dir == "" {
-		dir = panelState.workDir
-	}
-	if dir == "" {
-		dir = "/var/lib/sout"
+		dir = getWorkDir()
 	}
 	return filepath.Join(dir, "credentials.json")
 }

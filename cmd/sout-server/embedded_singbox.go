@@ -28,6 +28,7 @@ import (
 	sbinbound "github.com/sagernet/sing-box/adapter/inbound"
 	sboutbound "github.com/sagernet/sing-box/adapter/outbound"
 	sbservice "github.com/sagernet/sing-box/adapter/service"
+	C "github.com/sagernet/sing-box/constant"
 	sbdns "github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/log"
@@ -87,7 +88,7 @@ func defaultSoutDataDir() string {
 	if mgr := getGlobalManager(); mgr != nil && strings.TrimSpace(mgr.workDir) != "" {
 		return mgr.workDir
 	}
-	return defaultSoutDataDirPath
+	return getWorkDir()
 }
 
 func resolveDNSStrategyFor(dataDir string, bypassCache bool) string {
@@ -178,6 +179,138 @@ type embeddedEngine struct {
 	listenIP          string
 	dataDir           string
 	lookupIP          ipLookupFunc
+
+	boundPortsMu sync.RWMutex
+	boundPorts   map[string]int
+}
+
+type portCaptureLogger struct {
+	log.ContextLogger
+	onPort func(port int)
+}
+
+func (l *portCaptureLogger) Info(args ...any) {
+	if l.onPort != nil && len(args) >= 2 {
+		if msg, ok := args[0].(string); ok && strings.Contains(msg, "tcp server started at") {
+			if p := extractTCPPortFromArg(args[1]); p > 0 {
+				l.onPort(p)
+			}
+		}
+	}
+	if l.ContextLogger != nil {
+		l.ContextLogger.Info(args...)
+	}
+}
+
+func extractTCPPortFromArg(v any) int {
+	switch a := v.(type) {
+	case *net.TCPAddr:
+		return a.Port
+	case net.Addr:
+		_, portStr, err := net.SplitHostPort(a.String())
+		if err == nil {
+			if p, err2 := strconv.Atoi(portStr); err2 == nil && p > 0 {
+				return p
+			}
+		}
+	case string:
+		_, portStr, err := net.SplitHostPort(strings.TrimSpace(a))
+		if err == nil {
+			if p, err2 := strconv.Atoi(portStr); err2 == nil && p > 0 {
+				return p
+			}
+		}
+	}
+	return 0
+}
+
+func registerPortCapturingSOCKSInbound(registry *sbinbound.Registry, onPort func(tag string, port int)) {
+	sbinbound.Register[option.SocksInboundOptions](registry, C.TypeSOCKS,
+		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SocksInboundOptions) (adapter.Inbound, error) {
+			wrapped := &portCaptureLogger{
+				ContextLogger: logger,
+				onPort: func(p int) {
+					if onPort != nil {
+						onPort(tag, p)
+					}
+				},
+			}
+			return socks.NewInbound(ctx, router, wrapped, tag, options)
+		})
+}
+
+func registerPortCapturingVLESSInbound(registry *sbinbound.Registry, onPort func(tag string, port int)) {
+	sbinbound.Register[option.VLESSInboundOptions](registry, C.TypeVLESS,
+		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
+			wrapped := &portCaptureLogger{
+				ContextLogger: logger,
+				onPort: func(p int) {
+					if onPort != nil {
+						onPort(tag, p)
+					}
+				},
+			}
+			return vless.NewInbound(ctx, router, wrapped, tag, options)
+		})
+}
+
+func (e *embeddedEngine) setBoundPort(tag string, port int) {
+	if e == nil || tag == "" || port <= 0 {
+		return
+	}
+	e.boundPortsMu.Lock()
+	if e.boundPorts == nil {
+		e.boundPorts = make(map[string]int)
+	}
+	e.boundPorts[tag] = port
+	e.boundPortsMu.Unlock()
+}
+
+func (e *embeddedEngine) GetBoundPort(tag string) int {
+	if e == nil || tag == "" {
+		return 0
+	}
+	e.boundPortsMu.RLock()
+	defer e.boundPortsMu.RUnlock()
+	return e.boundPorts[tag]
+}
+
+// BoundPortForWSPath 查找当前内嵌 inboundBox 中匹配指定 WebSocket path 的本地入站实际监听端口（支持 listen_port: 0 动态回源）
+func (e *embeddedEngine) BoundPortForWSPath(wsPath string) int {
+	if e == nil {
+		return 0
+	}
+	cleanTarget := strings.Trim(strings.TrimSpace(wsPath), "/")
+	if cleanTarget == "" {
+		return 0
+	}
+	e.mu.Lock()
+	var matchedTags []string
+	for tag, cfg := range e.inboundConfigs {
+		if cfg == nil {
+			continue
+		}
+		tr, ok := cfg["transport"].(map[string]any)
+		if !ok || tr == nil {
+			continue
+		}
+		if tType, _ := tr["type"].(string); !strings.EqualFold(tType, "ws") {
+			continue
+		}
+		p, _ := tr["path"].(string)
+		if strings.Trim(strings.TrimSpace(p), "/") == cleanTarget {
+			matchedTags = append(matchedTags, tag)
+		}
+	}
+	e.mu.Unlock()
+
+	sort.Strings(matchedTags)
+	for _, tag := range matchedTags {
+		if port := e.GetBoundPort(tag); port > 0 {
+			return port
+		}
+	}
+	return 0
 }
 
 func (e *embeddedEngine) SetTunnelProvider(p TunnelProvider) {
@@ -209,6 +342,7 @@ func newEmbeddedEngine(listenIP string) (*embeddedEngine, error) {
 		inboundConfigs: make(map[string]map[string]any),
 		activeTunnels:  make(map[int]*Tunnel),
 		listenIP:       listenIP,
+		boundPorts:     make(map[string]int),
 	}
 
 	// 1. 初始化 inboundCtx：注册所有入站协议、sout-dynamic 动态出站以及本地 DNS
@@ -217,8 +351,8 @@ func newEmbeddedEngine(listenIP string) (*embeddedEngine, error) {
 	inboundEndpoints := sbendpoint.NewRegistry()
 	inboundDNS := sbdns.NewTransportRegistry()
 
-	socks.RegisterInbound(inboundInbounds)
-	vless.RegisterInbound(inboundInbounds)
+	registerPortCapturingSOCKSInbound(inboundInbounds, engine.setBoundPort)
+	registerPortCapturingVLESSInbound(inboundInbounds, engine.setBoundPort)
 	vmess.RegisterInbound(inboundInbounds)
 	trojan.RegisterInbound(inboundInbounds)
 	hysteria2.RegisterInbound(inboundInbounds)
@@ -253,7 +387,7 @@ func newEmbeddedEngine(listenIP string) (*embeddedEngine, error) {
 
 	openvpn.RegisterEndpoint(outboundEndpoints)
 	wireguard.RegisterEndpoint(outboundEndpoints)
-	socks.RegisterInbound(outboundInbounds)
+	registerPortCapturingSOCKSInbound(outboundInbounds, engine.setBoundPort)
 	direct.RegisterOutbound(outboundOutbounds)
 	local.RegisterTransport(outboundDNS)
 
@@ -363,46 +497,50 @@ func (e *embeddedEngine) rebuildInboundBoxLocked() error {
 
 	dnsConfig := buildEmbeddedDNSConfig(resolveDNSStrategyFor(e.dataDir, true))
 
-	boxConfig := map[string]any{
-		"log": map[string]any{
-			"level":     "warn",
-			"timestamp": true,
-		},
-		"dns":      dnsConfig,
-		"inbounds": inboundsRaw,
-		"outbounds": []any{
-			map[string]any{
-				"type": "direct",
-				"tag":  "direct",
+	buildBoxConfig := func(inboundsList []any) map[string]any {
+		return map[string]any{
+			"log": map[string]any{
+				"level":     "warn",
+				"timestamp": true,
 			},
-			map[string]any{
-				"type": soutDynamicOutboundType,
-				"tag":  soutDynamicOutboundType,
-			},
-		},
-		"route": map[string]any{
-			"rules": []any{
+			"dns":      dnsConfig,
+			"inbounds": inboundsList,
+			"outbounds": []any{
 				map[string]any{
-					"ip_cidr": []any{"255.255.255.255/32", "224.0.0.0/4", "ff00::/8"},
-					"action":  "reject",
-					"method":  "drop",
+					"type": "direct",
+					"tag":  "direct",
 				},
 				map[string]any{
-					"domain":   []any{"localhost"},
-					"outbound": "direct",
-				},
-				map[string]any{
-					"ip_is_private": true,
-					"outbound":      "direct",
-				},
-				map[string]any{
-					"inbound":  []any{"cf-tunnel-in"},
-					"outbound": "direct",
+					"type": soutDynamicOutboundType,
+					"tag":  soutDynamicOutboundType,
 				},
 			},
-			"final": soutDynamicOutboundType,
-		},
+			"route": map[string]any{
+				"rules": []any{
+					map[string]any{
+						"ip_cidr": []any{"255.255.255.255/32", "224.0.0.0/4", "ff00::/8"},
+						"action":  "reject",
+						"method":  "drop",
+					},
+					map[string]any{
+						"domain":   []any{"localhost"},
+						"outbound": "direct",
+					},
+					map[string]any{
+						"ip_is_private": true,
+						"outbound":      "direct",
+					},
+					map[string]any{
+						"inbound":  []any{"cf-tunnel-in"},
+						"outbound": soutDynamicOutboundType,
+					},
+				},
+				"final": soutDynamicOutboundType,
+			},
+		}
 	}
+
+	boxConfig := buildBoxConfig(inboundsRaw)
 
 	opt, err := decodeSingBoxOptions[option.Options](e.inboundCtx, boxConfig)
 	if err != nil {
@@ -427,7 +565,7 @@ func (e *embeddedEngine) rebuildInboundBoxLocked() error {
 				},
 				"route": map[string]any{
 					"rules": []any{
-						map[string]any{"inbound": []any{"cf-tunnel-in"}, "outbound": "direct"},
+						map[string]any{"inbound": []any{"cf-tunnel-in"}, "outbound": soutDynamicOutboundType},
 					},
 					"final": "direct",
 				},
@@ -455,6 +593,42 @@ func (e *embeddedEngine) rebuildInboundBoxLocked() error {
 	}
 
 	if err := startBoxWithRetry(newBox); err != nil {
+		// 受限端口环境优雅回退：若本地回环入站（如 vless-argo）因固定端口触发 EPERM/EACCES，自动降级为 listen_port=0 重试
+		if isBindPermissionError(err) && isRestrictedPortEnv() {
+			_ = safeCloseBox(newBox)
+			fallbackInbounds := make([]any, 0, len(inboundsRaw))
+			downgraded := false
+			for _, raw := range inboundsRaw {
+				ibMap, ok := raw.(map[string]any)
+				if !ok {
+					fallbackInbounds = append(fallbackInbounds, raw)
+					continue
+				}
+				clone := make(map[string]any, len(ibMap))
+				for k, v := range ibMap {
+					clone[k] = v
+				}
+				listenStr, _ := clone["listen"].(string)
+				if (listenStr == "127.0.0.1" || listenStr == "::1" || listenStr == "localhost") && int(getFloat(clone["listen_port"])) > 0 {
+					clone["listen"] = "127.0.0.1"
+					clone["listen_port"] = 0
+					downgraded = true
+				}
+				fallbackInbounds = append(fallbackInbounds, clone)
+			}
+			if downgraded {
+				stdlog.Printf("[sing-box] 固定回源端口触发权限拒绝 (%v)，自动将本地回环入站降级为 127.0.0.1:0 重试", err)
+				if fbOpt, fbErr := decodeSingBoxOptions[option.Options](e.inboundCtx, buildBoxConfig(fallbackInbounds)); fbErr == nil {
+					if fbBox, fbErr2 := sbox.New(sbox.Options{Context: e.inboundCtx, Options: fbOpt}); fbErr2 == nil {
+						if fbErr3 := startBoxWithRetry(fbBox); fbErr3 == nil {
+							e.inboundBox = fbBox
+							return nil
+						}
+						_ = safeCloseBox(fbBox)
+					}
+				}
+			}
+		}
 		return fmt.Errorf("启动 inboundBox 失败: %w", err)
 	}
 
@@ -517,12 +691,16 @@ func (e *embeddedEngine) rebuildOutboundBoxLocked() error {
 		endpointsRaw = append(endpointsRaw, endpointConfig)
 		endpointInboundTags = append(endpointInboundTags, endpointTag)
 
-		if tunnel.Port > 0 {
+		if tunnel.Port > 0 || isRestrictedPortEnv() {
+			listenPort := tunnel.Port
+			if listenPort < 0 {
+				listenPort = 0
+			}
 			socksConfig := map[string]any{
 				"type":        "socks",
 				"tag":         socksTag,
 				"listen":      e.listenIP,
-				"listen_port": tunnel.Port,
+				"listen_port": listenPort,
 			}
 			cred := tunnel.Cred
 			if cred.User != "" && cred.Pass != "" {
@@ -627,10 +805,60 @@ func (e *embeddedEngine) rebuildOutboundBoxLocked() error {
 	}
 
 	if err := startBoxWithRetry(newBox); err != nil {
-		return fmt.Errorf("启动 outboundBox 失败: %w", err)
+		// 若 SOCKS5 固定端口触发 EPERM/EACCES，降级全部 SOCKS5 监听为 127.0.0.1:0 重建并回写实际端口
+		if isBindPermissionError(err) && len(inboundsRaw) > 0 {
+			_ = safeCloseBox(newBox)
+			fbInbounds := make([]any, 0, len(inboundsRaw))
+			for _, raw := range inboundsRaw {
+				ibMap, ok := raw.(map[string]any)
+				if !ok {
+					fbInbounds = append(fbInbounds, raw)
+					continue
+				}
+				clone := make(map[string]any, len(ibMap))
+				for k, v := range ibMap {
+					clone[k] = v
+				}
+				clone["listen"] = "127.0.0.1"
+				clone["listen_port"] = 0
+				fbInbounds = append(fbInbounds, clone)
+			}
+			boxConfig["inbounds"] = fbInbounds
+			stdlog.Printf("[sing-box] SOCKS5 出口监听遇到权限拒绝 (%v)，自动回退至 127.0.0.1:0 动态端口", err)
+			if fbOpt, fbErr := decodeSingBoxOptions[option.Options](e.outboundCtx, boxConfig); fbErr == nil {
+				if fbBox, fbErr2 := sbox.New(sbox.Options{Context: e.outboundCtx, Options: fbOpt}); fbErr2 == nil {
+					if fbErr3 := startBoxWithRetry(fbBox); fbErr3 == nil {
+						newBox = fbBox
+						err = nil
+					} else {
+						_ = safeCloseBox(fbBox)
+						err = fbErr3
+					}
+				}
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("启动 outboundBox 失败: %w", err)
+		}
 	}
 
 	e.outboundBox = newBox
+
+	// 将内核动态分配的实际 SOCKS5 端口同步回写到对应 Tunnel.Port
+	for _, slot := range slots {
+		tunnel := e.activeTunnels[slot]
+		if tunnel == nil {
+			continue
+		}
+		socksTag := fmt.Sprintf("soutsocks%d", slot)
+		if bound := e.GetBoundPort(socksTag); bound > 0 {
+			tunnel.mu.Lock()
+			if tunnel.Port <= 0 || tunnel.Port != bound {
+				tunnel.Port = bound
+			}
+			tunnel.mu.Unlock()
+		}
+	}
 	return nil
 }
 
@@ -810,9 +1038,10 @@ func (o *soutDynamicOutbound) endpointFor(ctx context.Context, destination M.Soc
 		return nil, destination, fmt.Errorf("已拦截受限广播或多播目标流量: %s", destination.String())
 	}
 
-	// 特殊入站豁免：Cloudflare 隧道入站是纯反向代理回源流量，必须直连本机/局域网服务，严禁走代理出口
+	// 特殊入站豁免：Cloudflare 隧道入站是纯反向代理回源流量，必须直连本机/局域网服务，严禁走代理出口；
+	// 当内置网关运行在动态端口（如 127.0.0.1:0）时，自动将远端配置的回源地址重定向到网关实际端口。
 	if strings.EqualFold(metadata.Inbound, "cf-tunnel-in") || strings.HasPrefix(metadata.Inbound, "cf-tunnel") || strings.HasPrefix(metadata.Inbound, "cloudflared") {
-		return N.SystemDialer, destination, nil
+		return N.SystemDialer, rewriteCloudflaredGatewayDestination(destination), nil
 	}
 
 	// 本地回环与局域网私有地址直接走本机系统直连

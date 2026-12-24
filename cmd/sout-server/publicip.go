@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +58,8 @@ func hasIPv6Route() bool {
 // detectNetworkMode 识别母机的网络栈架构：
 // "ipv6_only" (纯 IPv6) | "dual_stack" (双栈) | "ipv4_only" (纯 IPv4)
 func detectNetworkMode() string {
-	for _, p := range []string{"/var/lib/sout/network_mode", "/var/lib/sout/network_stack"} {
+	wd := getWorkDir()
+	for _, p := range []string{filepath.Join(wd, "network_mode"), filepath.Join(wd, "network_stack")} {
 		if data, err := os.ReadFile(p); err == nil {
 			m := strings.TrimSpace(string(data))
 			if m == "ipv6_only" || m == "dual_stack" || m == "ipv4_only" {
@@ -107,7 +112,8 @@ func hostPublicIP() string {
 	publicIPMu.Unlock()
 
 	// 优先从安装时记录的持久化文件读取
-	for _, p := range []string{"/var/lib/sout/host_ipv4", "/var/lib/sout/host_ip"} {
+	wd := getWorkDir()
+	for _, p := range []string{filepath.Join(wd, "host_ipv4"), filepath.Join(wd, "host_ip")} {
 		if data, err := os.ReadFile(p); err == nil {
 			val := strings.TrimSpace(string(data))
 			if parsed := net.ParseIP(val); parsed != nil && parsed.To4() != nil {
@@ -141,16 +147,38 @@ func hostPublicIP() string {
 	return ip
 }
 
-// probePublicIP 逐个问外部接口，拿到第一个合法的 IPv4 就返回。
+// probePublicIP 逐个问外部接口，拿到第一个合法的 IPv4 就返回（优先纯 Go HTTP，免 fork 进程）。
 func probePublicIP() string {
-	for _, url := range publicIPSources {
-		out, err := exec.Command("curl", "-4", "-s", "--max-time", "2", url).Output()
-		if err != nil {
-			continue
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout: 2500 * time.Millisecond,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp4", addr)
+			},
+		},
+	}
+	for _, u := range publicIPSources {
+		if resp, err := client.Get(u); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+			_ = resp.Body.Close()
+			ip := strings.TrimSpace(string(body))
+			if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+				return parsed.String()
+			}
 		}
-		ip := strings.TrimSpace(string(out))
-		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
-			return ip
+	}
+	if hasCmd("curl") {
+		for _, url := range publicIPSources {
+			out, err := exec.Command("curl", "-4", "-s", "--max-time", "2", url).Output()
+			if err != nil {
+				continue
+			}
+			ip := strings.TrimSpace(string(out))
+			if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+				return ip
+			}
 		}
 	}
 	return ""
@@ -192,7 +220,8 @@ func hostPublicIPv6() string {
 	publicIPv6Mu.Unlock()
 
 	// 优先从安装时记录的持久化文件读取
-	for _, p := range []string{"/var/lib/sout/host_ipv6", "/var/lib/sout/host_ip"} {
+	wd := getWorkDir()
+	for _, p := range []string{filepath.Join(wd, "host_ipv6"), filepath.Join(wd, "host_ip")} {
 		if data, err := os.ReadFile(p); err == nil {
 			val := strings.TrimSpace(string(data))
 			if parsed := net.ParseIP(val); parsed != nil && parsed.To4() == nil && parsed.To16() != nil {
@@ -228,12 +257,13 @@ func hostPublicIPv6() string {
 // hostConnectIP 返回母机公网直连 IP。
 // 双栈或纯 IPv4 环境返回 IPv4，纯 IPv6 环境返回 IPv6。
 func hostConnectIP() string {
+	wd := getWorkDir()
 	mode := detectNetworkMode()
 	if mode == "ipv6_only" {
 		if v6 := hostPublicIPv6(); v6 != "" {
 			return v6
 		}
-		for _, p := range []string{"/var/lib/sout/host_ipv6", "/var/lib/sout/host_ip"} {
+		for _, p := range []string{filepath.Join(wd, "host_ipv6"), filepath.Join(wd, "host_ip")} {
 			if data, err := os.ReadFile(p); err == nil {
 				val := strings.TrimSpace(string(data))
 				if val != "" && val != "127.0.0.1" {
@@ -245,7 +275,7 @@ func hostConnectIP() string {
 	}
 
 	// 优先直接利用持久化文件中记录的地址（已校验存在），避免页面打开时做网络探测
-	for _, p := range []string{"/var/lib/sout/host_ipv4", "/var/lib/sout/host_ip", "/var/lib/sout/host_ipv6"} {
+	for _, p := range []string{filepath.Join(wd, "host_ipv4"), filepath.Join(wd, "host_ip"), filepath.Join(wd, "host_ipv6")} {
 		if data, err := os.ReadFile(p); err == nil {
 			val := strings.TrimSpace(string(data))
 			if parsed := net.ParseIP(val); parsed != nil && !parsed.IsLoopback() {
@@ -263,7 +293,7 @@ func hostConnectIP() string {
 		return v6
 	}
 	// 尝试从持久化文件兜底（包括 IPv6）
-	for _, p := range []string{"/var/lib/sout/host_ip", "/var/lib/sout/host_ipv6"} {
+	for _, p := range []string{filepath.Join(wd, "host_ip"), filepath.Join(wd, "host_ipv6")} {
 		if data, err := os.ReadFile(p); err == nil {
 			val := strings.TrimSpace(string(data))
 			if val != "" && val != "127.0.0.1" {
@@ -274,18 +304,39 @@ func hostConnectIP() string {
 	return ""
 }
 
-// probePublicIPv6 逐个问外部接口，拿到第一个合法的 IPv6 就返回。
-// 无 IPv6 出口时 curl 会超时/报错，这里直接跳过，不影响 IPv4 流程。
+// probePublicIPv6 逐个问外部接口，拿到第一个合法的 IPv6 就返回（优先纯 Go HTTP，免 fork 进程）。
 func probePublicIPv6() string {
-	for _, url := range publicIPv6Sources {
-		out, err := exec.Command("curl", "-6", "-s", "--max-time", "2", url).Output()
-		if err != nil {
-			continue
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout: 2500 * time.Millisecond,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp6", addr)
+			},
+		},
+	}
+	for _, u := range publicIPv6Sources {
+		if resp, err := client.Get(u); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+			_ = resp.Body.Close()
+			ip := strings.TrimSpace(string(body))
+			if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil && parsed.To16() != nil {
+				return parsed.String()
+			}
 		}
-		ip := strings.TrimSpace(string(out))
-		parsed := net.ParseIP(ip)
-		if parsed != nil && parsed.To4() == nil && parsed.To16() != nil {
-			return parsed.String()
+	}
+	if hasCmd("curl") {
+		for _, url := range publicIPv6Sources {
+			out, err := exec.Command("curl", "-6", "-s", "--max-time", "2", url).Output()
+			if err != nil {
+				continue
+			}
+			ip := strings.TrimSpace(string(out))
+			parsed := net.ParseIP(ip)
+			if parsed != nil && parsed.To4() == nil && parsed.To16() != nil {
+				return parsed.String()
+			}
 		}
 	}
 	return ""

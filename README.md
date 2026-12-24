@@ -13,6 +13,50 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/ustdbus/sout/main/install.sh)
 ```
 
+在 FreeBSD/amd64（非 root 环境）上执行：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ustdbus/sout/main/install-freebsd.sh -o /tmp/install-freebsd.sh && sh /tmp/install-freebsd.sh
+```
+
+> 若系统未安装 `curl`，可直接使用 FreeBSD 原生 `fetch`：
+> ```sh
+> fetch -o /tmp/install-freebsd.sh https://raw.githubusercontent.com/ustdbus/sout/main/install-freebsd.sh && sh /tmp/install-freebsd.sh
+> ```
+> 若直接运行 `install.sh`，在检测到 FreeBSD 系统时也会自动路由至 `install-freebsd.sh`。
+
+---
+
+## FreeBSD / amd64 非 root 部署指南
+
+sout 原生支持 **FreeBSD/amd64 非 root 环境**（无需 systemd/OpenRC，无需 sudo/root 权限）：
+
+- **零 root 依赖**：所有二进制、配置与运行日志统一保存在 `$HOME/sout`（可通过 `-dir` 或 `SOUT_DIR` 自定义），不触碰 `/etc`、`/var`、`/usr/local`。
+- **动态端口与内嵌隧道**：
+  - Web 管理端口默认 `-web 0`（动态监听 `127.0.0.1:0`，实际端口自动写入 `$HOME/sout/web.port`），也可通过 `--web-port <PORT>` 指定固定端口；
+  - 内置网关回源端口支持设为 `0`（实际端口写入 `$HOME/sout/gateway.port`），配合内嵌 Cloudflare Tunnel（免费临时隧道或固定隧道）即可在不暴露本地端口的情况下访问面板、导出订阅与使用 VLESS-Argo 节点。
+- **离线 / 本地二进制安装**：
+  ```sh
+  sh install-freebsd.sh --bin /path/to/sout-server --quick-tunnel
+  ```
+
+### FreeBSD 常用运维命令
+
+```sh
+$HOME/sout/sout.sh               # 打开交互式运维菜单
+$HOME/sout/sout.sh start         # 后台启动（nohup + PID 管理，日志写入 $HOME/sout/sout.log）
+$HOME/sout/sout.sh stop          # 优雅停止服务
+$HOME/sout/sout.sh restart       # 重启服务
+$HOME/sout/sout.sh status        # 查看运行状态、PID、内存与端口
+$HOME/sout/sout.sh info          # 查看面板口令、访问路径、实际端口与隧道/订阅链接
+$HOME/sout/sout.sh logs -f       # 实时查看运行日志
+$HOME/sout/sout.sh tunnel quick  # 一键开启免费临时隧道（亦支持 tunnel 交互配置固定隧道 / tunnel off 关闭）
+$HOME/sout/sout.sh update        # 从 GitHub Release 更新 sout-freebsd-amd64.tar.gz
+$HOME/sout/sout.sh uninstall     # 一键干净卸载（停进程并清理 $HOME/sout 目录）
+```
+
+> FreeBSD 默认启用 256MB 低内存软上限保护；如需自定义，可在 `$HOME/sout/sout.env` 中设置 `SOUT_MEM_LIMIT_MB`（或安装时传 `--mem-limit 128`）。如部署在端口或进程受限的托管环境，用户可按需自行指定已开放端口或配置保活。
+
 ---
 
 ## 系统配置要求与超低内存调优

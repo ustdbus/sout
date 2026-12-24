@@ -10,3 +10,7 @@ __pycache__/
 test_api.sh
 test_e2e.py
 /sout-server
+/sout-server-*
+*.pid
+dist/
+release_assets/
