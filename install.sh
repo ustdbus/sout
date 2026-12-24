@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
 set -e
 
-# FreeBSD 非 root 环境自动路由至专用安装脚本，不影响任何 Linux 流程
-if [[ "$(uname -s 2>/dev/null)" == "FreeBSD" ]]; then
+# FreeBSD 非 root 环境自动路由至专用安装脚本（纯 POSIX 语法，兼容无 bash 的精简 FreeBSD /bin/sh）
+if [ "$(uname -s 2>/dev/null)" = "FreeBSD" ]; then
   SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || pwd)"
-  if [[ -f "${SCRIPT_DIR}/install-freebsd.sh" ]]; then
+  if [ -f "${SCRIPT_DIR}/install-freebsd.sh" ]; then
     exec sh "${SCRIPT_DIR}/install-freebsd.sh" "$@"
   fi
   _repo="${REPO:-ustdbus/sout}"
   _tmp_script="$(mktemp "${TMPDIR:-/tmp}/install-freebsd.XXXXXX")"
+  _fb_url1="https://raw.githubusercontent.com/${_repo}/main/install-freebsd.sh"
+  _fb_url2="https://ghproxy.net/${_fb_url1}"
+  _dl_ok=0
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "https://raw.githubusercontent.com/${_repo}/main/install-freebsd.sh" -o "$_tmp_script"
+    (curl -fsSL --connect-timeout 10 "$_fb_url1" -o "$_tmp_script" || curl -fsSL --connect-timeout 10 "$_fb_url2" -o "$_tmp_script") && _dl_ok=1
   elif command -v fetch >/dev/null 2>&1; then
-    fetch -q -o "$_tmp_script" "https://raw.githubusercontent.com/${_repo}/main/install-freebsd.sh"
+    (fetch -q -T 10 -o "$_tmp_script" "$_fb_url1" || fetch -q -T 10 -o "$_tmp_script" "$_fb_url2") && _dl_ok=1
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$_tmp_script" "https://raw.githubusercontent.com/${_repo}/main/install-freebsd.sh"
+    (wget -q -T 10 -O "$_tmp_script" "$_fb_url1" || wget -q -T 10 -O "$_tmp_script" "$_fb_url2") && _dl_ok=1
   else
-    echo "错误: 未找到 curl / fetch / wget，无法下载 install-freebsd.sh" >&2
+    printf '错误: 未找到 curl / fetch / wget，无法下载 install-freebsd.sh\n' >&2
+    rm -f "$_tmp_script"
+    exit 1
+  fi
+  if [ "$_dl_ok" != "1" ] || [ ! -s "$_tmp_script" ]; then
+    printf '错误: 下载 install-freebsd.sh 失败，请检查网络连接。\n' >&2
     rm -f "$_tmp_script"
     exit 1
   fi
@@ -328,7 +336,7 @@ install_pkgs() {
 
 kill_port() {
   local port="$1"
-  [[ -z "$port" ]] && return 0
+  [[ -z "$port" || ! "$port" =~ ^[0-9]+$ || "$port" -le 0 ]] && return 0
   if command -v fuser >/dev/null 2>&1; then
     fuser -k -9 "${port}/tcp" >/dev/null 2>&1 || true
   elif command -v ss >/dev/null 2>&1; then
@@ -806,6 +814,33 @@ ask_tunnel_setup
 # [第二步] 询问 / 检测并安装后端 (s-ui 面板 / sing-box 原生内核)
 # ==============================================================================
 SUI_INSTALLED_BY_US=0
+USE_DYNAMIC_LOOPBACK="n"
+
+ask_dynamic_loopback_setup() {
+  echo
+  echo "================================================================"
+  echo "  [动态回环端口配置]"
+  echo "  💡 提示：内部端口紧张的机器，如: serv00 建议开启。"
+  echo "  开启后，内嵌 sing-box 的隧道回源节点 (vless-argo) 与反代后的 Web 面板"
+  echo "  将由内核自动分配本机回环临时端口 (127.0.0.1:0)，不占用固定端口额度。"
+  echo "================================================================"
+  local dl_choice=""
+  if [[ -t 0 ]]; then
+    read -rp "  是否启用动态回环端口配置？[y/N] (回车默认 N，输入 Y 则启用): " dl_choice
+  elif [[ -c /dev/tty ]]; then
+    read -rp "  是否启用动态回环端口配置？[y/N] (回车默认 N，输入 Y 则启用): " dl_choice < /dev/tty || dl_choice="n"
+  else
+    dl_choice="n"
+  fi
+  dl_choice=$(echo "$dl_choice" | tr -d ' \r\n')
+  if [[ "${dl_choice,,}" == "y" || "${dl_choice,,}" == "yes" ]]; then
+    USE_DYNAMIC_LOOPBACK="y"
+    echo "  [✓] 已启用动态回环端口配置 (127.0.0.1:0)"
+  else
+    USE_DYNAMIC_LOOPBACK="n"
+    echo "  [✓] 保持默认固定本地端口模式"
+  fi
+}
 
 ensure_backend() {
   local has_sui=0
@@ -934,6 +969,7 @@ ensure_backend() {
       ;;
     2)
       install_singbox
+      ask_dynamic_loopback_setup
       ;;
     3)
       echo
@@ -967,12 +1003,21 @@ seed_settings() {
   if [[ -f "$target" ]]; then
     return
   fi
-  cat > "$target" <<SEEOF
+  if [[ "$USE_DYNAMIC_LOOPBACK" == "y" && "$WANT_TUNNEL" == "y" ]]; then
+    cat > "$target" <<SEEOF
+{
+  "port": 0,
+  "listen_addr": "127.0.0.1"
+}
+SEEOF
+  else
+    cat > "$target" <<SEEOF
 {
   "port": ${WEB_PORT},
   "listen_addr": "0.0.0.0"
 }
 SEEOF
+  fi
   chmod 600 "$target"
 }
 
@@ -980,6 +1025,10 @@ svc_install() {
   echo "      正在注册系统服务 (${INIT_SYS})..."
   local sout_env_systemd=""
   local sout_env_openrc=""
+  if [[ "$USE_DYNAMIC_LOOPBACK" == "y" ]]; then
+    sout_env_systemd='Environment="SOUT_RESTRICTED_PORTS=1"'
+    sout_env_openrc='export SOUT_RESTRICTED_PORTS="1"'
+  fi
 
   if [[ "$INIT_SYS" == systemd ]]; then
     cat > /etc/systemd/system/sout.service <<SVCEOF
@@ -1194,6 +1243,11 @@ if [[ "$backend_kind" == "s-ui" ]] || check_sui; then
   echo -n "s-ui" > "${WORK_DIR}/panel_mode"
 else
   echo -n "sing-box" > "${WORK_DIR}/panel_mode"
+  if [[ "$USE_DYNAMIC_LOOPBACK" == "y" ]]; then
+    echo -n "1" > "${WORK_DIR}/dynamic_loopback"
+  else
+    echo -n "0" > "${WORK_DIR}/dynamic_loopback"
+  fi
   if [[ "$INIT_SYS" == "systemd" ]]; then
     systemctl stop sing-box >/dev/null 2>&1 || true
     systemctl disable sing-box >/dev/null 2>&1 || true
@@ -1239,6 +1293,9 @@ if [[ "$is_pure_ipv6" -eq 1 ]]; then
   echo "      正在自动申请注册 Cloudflare WARP 账号并建立前置出口隧道..."
   sout_pw=$(cat "${WORK_DIR}/password" 2>/dev/null | tr -d ' \r\n')
   cur_port=$(json_get "${WORK_DIR}/settings.json" port)
+  if [[ -z "$cur_port" || "$cur_port" == "0" ]]; then
+    cur_port=$(cat "${WORK_DIR}/web.port" 2>/dev/null | tr -d ' \r\n' || true)
+  fi
   cur_port="${cur_port:-43322}"
   sout_bp=$(cat "${WORK_DIR}/basepath" 2>/dev/null | tr -d ' \r\n')
   sout_bp="/${sout_bp#/}"
@@ -1272,7 +1329,11 @@ if [[ "$WANT_TUNNEL" == "y" ]]; then
     echo "  [+] 正在根据第一步输入的参数配置 Cloudflare隧道连接与轻量流量分流..."
   fi
   if [[ -x /usr/local/bin/sout ]]; then
-    /usr/local/bin/sout setup_tunnel "$TUNNEL_DOMAIN" "$TUNNEL_TOKEN" "$TUNNEL_PORT" "${APPLY_CERT:-n}" "${CF_DNS_KEY:-}" "$SUI_ADMIN_PASS" "$SUI_PASS_IS_RANDOM"
+    if [[ "$USE_DYNAMIC_LOOPBACK" == "y" ]]; then
+      SOUT_RESTRICTED_PORTS=1 DYNAMIC_LOOPBACK=1 /usr/local/bin/sout setup_tunnel "$TUNNEL_DOMAIN" "$TUNNEL_TOKEN" "$TUNNEL_PORT" "${APPLY_CERT:-n}" "${CF_DNS_KEY:-}" "$SUI_ADMIN_PASS" "$SUI_PASS_IS_RANDOM"
+    else
+      /usr/local/bin/sout setup_tunnel "$TUNNEL_DOMAIN" "$TUNNEL_TOKEN" "$TUNNEL_PORT" "${APPLY_CERT:-n}" "${CF_DNS_KEY:-}" "$SUI_ADMIN_PASS" "$SUI_PASS_IS_RANDOM"
+    fi
   fi
 else
   # 直连模式：自动配置免域名的直连 VLESS-Reality 节点

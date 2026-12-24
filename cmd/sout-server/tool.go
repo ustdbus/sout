@@ -2416,8 +2416,11 @@ func toolSUIInitBaseNodes(args []string) {
 	}
 	tunnelToken := strings.TrimSpace(os.Getenv("TUNNEL_TOKEN"))
 	onlyReality := (os.Getenv("ONLY_REALITY") == "true") || (domain == "" && tunnelToken == "")
+	dynamicLoopback := !hasSUI && (isTruthyEnv("DYNAMIC_LOOPBACK") || isRestrictedPortEnv())
 
-	if nodePort <= 0 {
+	if dynamicLoopback && nodePort <= 0 {
+		nodePort = 0
+	} else if nodePort <= 0 {
 		nodePort = 2082
 	}
 	if realityPort <= 0 {

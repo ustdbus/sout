@@ -2128,9 +2128,25 @@ setup_gateway_proxy() {
     fi
   fi
 
-  sout_port="${old_sout_port:-$(rand_local_port)}"
+  local use_dynamic_loopback="false"
+  if [[ "$has_sui" != "true" ]]; then
+    local dl_flag="${DYNAMIC_LOOPBACK:-${SOUT_RESTRICTED_PORTS:-}}"
+    if [[ -z "$dl_flag" && -f "${WORK_DIR}/dynamic_loopback" ]]; then
+      dl_flag=$(tr -d ' \r\n' < "${WORK_DIR}/dynamic_loopback" 2>/dev/null || true)
+    fi
+    if [[ "$dl_flag" == "1" || "${dl_flag,,}" == "true" || "${dl_flag,,}" == "yes" ]]; then
+      use_dynamic_loopback="true"
+    fi
+  fi
+
+  if [[ "$use_dynamic_loopback" == "true" ]]; then
+    sout_port="0"
+    node_port="0"
+  else
+    sout_port="${old_sout_port:-$(rand_local_port)}"
+    node_port="${old_node_port:-$(rand_local_port)}"
+  fi
   sub_port="${old_sub_port:-$(rand_local_port)}"
-  node_port="${old_node_port:-$(rand_local_port)}"
   reality_port="${old_reality_port:-$(rand_local_port)}"
 
   local cur_bp
@@ -2212,6 +2228,8 @@ setup_gateway_proxy() {
   TUNNEL_TOKEN="$tunnel_token" \
   TUNNEL_PROTOCOL="$protocol" \
   IS_PURE_IPV6="$is_pure_v6" \
+  DYNAMIC_LOOPBACK="$( [[ "$use_dynamic_loopback" == "true" ]] && echo 1 || echo 0 )" \
+  SOUT_RESTRICTED_PORTS="$( [[ "$use_dynamic_loopback" == "true" ]] && echo 1 || echo "${SOUT_RESTRICTED_PORTS:-}" )" \
   sout_tool sui-init-base-nodes
   then
     echo -e "  ${Y}[!] 节点 API 自动配置未完成，请稍后手动检查。${N}"
@@ -3559,13 +3577,26 @@ gateway_menu() {
             [[ -z "$sui_port" ]] && sui_port="0"
             [[ -z "$node_port" ]] && node_port="2082"
 
+            local sout_port_desc="$sout_port"
+            if [[ "$sout_port" == "0" ]]; then
+              local actual_wp
+              actual_wp=$(tr -d ' \r\n' < "${WORK_DIR}/web.port" 2>/dev/null || true)
+              if [[ -n "$actual_wp" ]]; then
+                sout_port_desc="${actual_wp} (动态回环)"
+              else
+                sout_port_desc="动态回环 (:0)"
+              fi
+            fi
+            local node_port_desc="$node_port"
+            [[ "$node_port" == "0" ]] && node_port_desc="动态回环 (:0)"
+
             echo
             echo -e "${B}========================================${N}"
             echo -e "${B}  内置轻量反代网关与流量分流详情${N}"
             echo -e "${B}========================================${N}"
             echo -e "  网关正在监听:    ${Y}127.0.0.1:${tun_p}${N}"
             echo
-            echo -e "  ${G}• 将 /${sout_p}/ 路径流量转发至:   127.0.0.1:${sout_port} (sout 管理面板)${N}"
+            echo -e "  ${G}• 将 /${sout_p}/ 路径流量转发至:   127.0.0.1:${sout_port_desc} (sout 管理面板)${N}"
             echo -e "    外网访问: https://${dom}/${sout_p}/"
             echo
             if is_sui_backend && [[ -n "$sui_p" && "$sui_port" -gt 0 ]]; then
@@ -3573,15 +3604,15 @@ gateway_menu() {
               echo -e "    外网访问: https://${dom}/${sui_p}/"
               echo
             else
-              echo -e "  ${G}• 核心后端:                       127.0.0.1:${node_port} (sing-box 原生内核)${N}"
+              echo -e "  ${G}• 核心后端:                       127.0.0.1:${node_port_desc} (sing-box 原生内核)${N}"
               echo -e "    核心配置: /etc/sing-box/config.json"
               echo
             fi
-            echo -e "  ${G}• 将 /${sout_p}/sub 路径流量转发至: 127.0.0.1:${sout_port} (订阅接口)${N}"
+            echo -e "  ${G}• 将 /${sout_p}/sub 路径流量转发至: 127.0.0.1:${sout_port_desc} (订阅接口)${N}"
             echo -e "    订阅链接: https://${dom}/${sout_p}/sub=$(cat "${WORK_DIR}/password" 2>/dev/null || echo "")"
             if [[ -n "$ws_p" ]]; then
               echo
-              echo -e "  ${G}• 将 /${ws_p}/ 路径流量转发至:     127.0.0.1:${node_port} (节点流量)${N}"
+              echo -e "  ${G}• 将 /${ws_p}/ 路径流量转发至:     127.0.0.1:${node_port_desc} (节点流量)${N}"
             fi
             echo
             echo -e "  ${G}• 根路径 / 及其他未知路径:        直接丢弃连接 (返回 Cloudflare 502 错误页)${N}"

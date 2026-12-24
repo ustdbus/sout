@@ -683,3 +683,55 @@ func TestDynamicLoopbackNodeEditPreferredDomainWithoutFixedPort(t *testing.T) {
 		t.Fatalf("unexpected updated argo link: %v", links)
 	}
 }
+
+func TestDynamicLoopbackFlagPriorityAndInitBaseNodes(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SOUT_DIR", dir)
+	t.Setenv("SOUT_NON_ROOT", "")
+	t.Setenv("SOUT_RESTRICTED_PORTS", "")
+
+	// 1. Linux root 无标志文件时默认为 false
+	runtimeCfgMu.Lock()
+	origOS := runtimeGOOSOverride
+	origNR := runtimeNonRoot
+	origWD := runtimeWorkDir
+	runtimeGOOSOverride = "linux"
+	runtimeNonRoot = false
+	runtimeWorkDir = dir
+	runtimeCfgMu.Unlock()
+	defer func() {
+		runtimeCfgMu.Lock()
+		runtimeGOOSOverride = origOS
+		runtimeNonRoot = origNR
+		runtimeWorkDir = origWD
+		runtimeCfgMu.Unlock()
+	}()
+
+	if isRestrictedPortEnv() {
+		t.Fatalf("expected false on linux root without dynamic_loopback flag")
+	}
+
+	// 2. workDir/dynamic_loopback=1 在 Linux root 下开启
+	if err := os.WriteFile(filepath.Join(dir, "dynamic_loopback"), []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !isRestrictedPortEnv() {
+		t.Fatalf("expected true when dynamic_loopback=1 on linux root")
+	}
+
+	// 3. 显式环境变量 SOUT_RESTRICTED_PORTS=0 优先级高于文件与 FreeBSD 默认值
+	runtimeCfgMu.Lock()
+	runtimeGOOSOverride = "freebsd"
+	runtimeCfgMu.Unlock()
+	t.Setenv("SOUT_RESTRICTED_PORTS", "0")
+	if isRestrictedPortEnv() {
+		t.Fatalf("expected explicit SOUT_RESTRICTED_PORTS=0 to override freebsd default")
+	}
+	t.Setenv("SOUT_RESTRICTED_PORTS", "")
+	if err := os.WriteFile(filepath.Join(dir, "dynamic_loopback"), []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if isRestrictedPortEnv() {
+		t.Fatalf("expected explicit dynamic_loopback=0 file to disable on freebsd")
+	}
+}

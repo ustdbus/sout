@@ -5,9 +5,12 @@ set -e
 
 REPO="${REPO:-ustdbus/sout}"
 WORK_DIR="${SOUT_DIR:-$HOME/sout}"
-WEB_PORT="${SOUT_WEB_PORT:-0}"
+WEB_PORT="${SOUT_WEB_PORT:-}"
+WEB_PORT_EXPLICIT=0
+[ -n "$WEB_PORT" ] && WEB_PORT_EXPLICIT=1
 LISTEN_ADDR="${SOUT_LISTEN_ADDR:-}"
-GATEWAY_PORT="${SOUT_GATEWAY_PORT:-0}"
+GATEWAY_PORT="${SOUT_GATEWAY_PORT:-8081}"
+DYNAMIC_LOOPBACK="${SOUT_DYNAMIC_LOOPBACK:-}"
 QUICK_TUNNEL="${SOUT_QUICK_TUNNEL:-0}"
 TUNNEL_DOMAIN="${SOUT_TUNNEL_DOMAIN:-}"
 TUNNEL_TOKEN="${SOUT_TUNNEL_TOKEN:-}"
@@ -28,10 +31,10 @@ usage() {
 
 选项:
   --dir <path>             数据与安装目录（默认: $HOME/sout，也支持环境变量 SOUT_DIR）
-  --web-port <port>        Web 面板监听端口（默认: 0，动态分配本地回环端口并写入 web.port；
-                           也可填入自定义可用端口）
+  --web-port <port>        Web 面板监听端口（填 0 表示动态回环 127.0.0.1:0；固定端口默认 43322）
   --listen <addr>          Web 监听地址（web-port=0 时默认 127.0.0.1；固定端口时默认 0.0.0.0）
-  --gateway-port <port>    内置网关回源端口（默认: 0，配合 Cloudflare 隧道动态回源）
+  --gateway-port <port>    内置网关回源端口（默认: 8081；受限环境可填预留 TCP 端口或 0）
+  --dynamic-loopback       启用动态回环端口配置（127.0.0.1:0，内部端口紧张机器如 serv00 推荐）
   --quick-tunnel           启用内嵌 Cloudflare 免费临时隧道（免域名/免 Token）
   --tunnel-domain <dom>    可选：Cloudflare 固定隧道域名（如 panel.example.com）
   --tunnel-token <token>   可选：Cloudflare 固定隧道 Token
@@ -54,13 +57,15 @@ parse_args() {
         WORK_DIR="$2"; shift 2 ;;
       --web-port)
         [ $# -ge 2 ] || { printf '错误: --web-port 需要参数\n' >&2; exit 1; }
-        WEB_PORT="$2"; shift 2 ;;
+        WEB_PORT="$2"; WEB_PORT_EXPLICIT=1; shift 2 ;;
       --listen)
         [ $# -ge 2 ] || { printf '错误: --listen 需要参数\n' >&2; exit 1; }
         LISTEN_ADDR="$2"; shift 2 ;;
       --gateway-port)
         [ $# -ge 2 ] || { printf '错误: --gateway-port 需要参数\n' >&2; exit 1; }
         GATEWAY_PORT="$2"; shift 2 ;;
+      --dynamic-loopback)
+        DYNAMIC_LOOPBACK="1"; shift ;;
       --quick-tunnel)
         QUICK_TUNNEL=1; shift ;;
       --tunnel-domain)
@@ -187,7 +192,7 @@ check_environment() {
 }
 
 ask_options() {
-  if ! validate_port_allow_zero "$WEB_PORT"; then
+  if [ -n "$WEB_PORT" ] && ! validate_port_allow_zero "$WEB_PORT"; then
     printf '错误: 无效的 Web 端口: %s（应为 0-65535）\n' "$WEB_PORT" >&2
     exit 1
   fi
@@ -196,42 +201,97 @@ ask_options() {
     exit 1
   fi
 
-  if [ "$NONINTERACTIVE" != "1" ]; then
+  # [第一步] 与 Linux install.sh 保持一致：询问 Cloudflare 隧道与轻量流量分流
+  if [ "$NONINTERACTIVE" != "1" ] && [ -z "$TUNNEL_DOMAIN" ] && [ -z "$TUNNEL_TOKEN" ] && [ "$QUICK_TUNNEL" != "1" ]; then
     printf '\n'
-    printf '  端口策略说明:\n'
-    printf '    - 填 0（默认）: 由内核动态分配本地回环端口（写入 web.port），\n'
-    printf '                    配合内置 Cloudflare 隧道即可公网访问面板与使用节点。\n'
-    printf '    - 填固定端口:   直接监听指定端口（如 43322 或环境已开放端口）。\n'
-    prompt_read WEB_PORT "  请输入 Web 面板端口 [默认: ${WEB_PORT}]: " "$WEB_PORT"
-    if ! validate_port_allow_zero "$WEB_PORT"; then
-      printf '错误: 无效的 Web 端口: %s\n' "$WEB_PORT" >&2
-      exit 1
-    fi
-
-    if [ -z "$TUNNEL_DOMAIN" ] && [ -z "$TUNNEL_TOKEN" ] && [ "$QUICK_TUNNEL" != "1" ]; then
-      printf '\n'
-      printf '  内嵌 Cloudflare 隧道选项:\n'
-      printf '    1) 开启免费临时隧道（免域名/免 Token，无公网端口时推荐）\n'
-      printf '    2) 配置固定隧道（输入自定义域名与 Cloudflare Token）\n'
-      printf '    3) 暂不配置隧道（仅使用本地或直连端口）\n'
-      _cf_mode=""
-      prompt_read _cf_mode "  请选择 [1-3] (默认: 1): " "1"
-      case "$_cf_mode" in
-        1)
+    printf '================================================================\n'
+    printf '  💡 提示：NAT 机或受限环境推荐开启 Cloudflare 隧道代理，正常主机可不启用。\n'
+    printf '  👉 提示：域名与 Token 直接回车将自动开启 Cloudflare 官方免费临时隧道。\n'
+    printf '  📌 提示：如使用固定隧道，请提前准备好：\n'
+    printf '       1) 已在 Cloudflare 托管的访问域名\n'
+    printf '       2) Cloudflare 隧道 Token\n'
+    printf '       3) 本地回源端口 [默认 8081；如 serv00 等请填已预留 TCP 端口]\n'
+    printf '================================================================\n'
+    _want_tun=""
+    prompt_read _want_tun "  是否配置 Cloudflare隧道连接与轻量流量分流？[y/N]: " "n"
+    case "$_want_tun" in
+      y|Y|yes|YES|Yes)
+        printf '\n  [Cloudflare 隧道参数设置]\n'
+        prompt_read TUNNEL_DOMAIN "  1. 请输入您的访问域名 (如 example.com，直接回车则启用免费临时隧道): " ""
+        prompt_read TUNNEL_TOKEN "  2. 请输入 Cloudflare 隧道 Token (直接回车则启用免费临时隧道): " ""
+        prompt_read GATEWAY_PORT "  3. 请输入本地回源端口 [默认 ${GATEWAY_PORT}]: " "$GATEWAY_PORT"
+        if ! validate_port_allow_zero "$GATEWAY_PORT"; then
+          printf '错误: 无效的网关端口: %s\n' "$GATEWAY_PORT" >&2
+          exit 1
+        fi
+        if [ -z "$TUNNEL_DOMAIN" ] || [ -z "$TUNNEL_TOKEN" ]; then
+          TUNNEL_DOMAIN=""
+          TUNNEL_TOKEN=""
           QUICK_TUNNEL=1
-          ;;
-        2)
-          prompt_read TUNNEL_DOMAIN "    1) 隧道访问域名（如 panel.example.com）: " ""
-          prompt_read TUNNEL_TOKEN "    2) Cloudflare 隧道 Token: " ""
-          prompt_read GATEWAY_PORT "    3) 内置网关回源端口 [默认: 0，动态端口]: " "$GATEWAY_PORT"
-          if ! validate_port_allow_zero "$GATEWAY_PORT"; then
-            printf '错误: 无效的网关端口: %s\n' "$GATEWAY_PORT" >&2
-            exit 1
-          fi
+          printf '  [✓] 已选择开启 Cloudflare 官方免费临时隧道 (免域名/免Token)！\n'
+        else
+          printf '  [✓] 隧道参数已保存！\n'
+        fi
+        ;;
+      *)
+        ;;
+    esac
+  fi
+
+  # [第二步] 后端自动检测与动态回环端口配置（与 Linux 内嵌 sing-box 引导完全统一）
+  printf '\n'
+  printf '  [✓] 检测到 FreeBSD 非 root 环境，已自动选择 [2] 仅使用 sout 内嵌 sing-box（推荐）\n'
+
+  if [ -z "$DYNAMIC_LOOPBACK" ]; then
+    if [ "$WEB_PORT_EXPLICIT" = "1" ] && [ "$WEB_PORT" = "0" ]; then
+      DYNAMIC_LOOPBACK="1"
+    elif [ "$NONINTERACTIVE" = "1" ]; then
+      DYNAMIC_LOOPBACK="0"
+    else
+      printf '\n'
+      printf '================================================================\n'
+      printf '  [动态回环端口配置]\n'
+      printf '  💡 提示：内部端口紧张的机器，如: serv00 建议开启。\n'
+      printf '  开启后，内嵌 sing-box 的隧道回源节点 (vless-argo) 与反代后的 Web 面板\n'
+      printf '  将由内核自动分配本机回环临时端口 (127.0.0.1:0)，不占用固定端口额度。\n'
+      printf '================================================================\n'
+      _dl_choice=""
+      prompt_read _dl_choice "  是否启用动态回环端口配置？[y/N] (回车默认 N，输入 Y 则启用): " "n"
+      case "$_dl_choice" in
+        y|Y|yes|YES|Yes)
+          DYNAMIC_LOOPBACK="1"
+          printf '  [✓] 已启用动态回环端口配置 (127.0.0.1:0)\n'
           ;;
         *)
+          DYNAMIC_LOOPBACK="0"
+          printf '  [✓] 保持默认固定本地端口模式\n'
           ;;
       esac
+    fi
+  fi
+
+  case "$DYNAMIC_LOOPBACK" in
+    1|y|Y|yes|YES|true|TRUE) DYNAMIC_LOOPBACK="1" ;;
+    *) DYNAMIC_LOOPBACK="0" ;;
+  esac
+
+  _has_tunnel=0
+  if [ "$QUICK_TUNNEL" = "1" ] || { [ -n "$TUNNEL_DOMAIN" ] && [ -n "$TUNNEL_TOKEN" ]; }; then
+    _has_tunnel=1
+  fi
+
+  if [ "$WEB_PORT_EXPLICIT" != "1" ]; then
+    if [ "$DYNAMIC_LOOPBACK" = "1" ] && [ "$_has_tunnel" = "1" ]; then
+      WEB_PORT="0"
+    else
+      WEB_PORT="43322"
+      if [ "$NONINTERACTIVE" != "1" ]; then
+        prompt_read WEB_PORT "  请输入 Web 面板监听端口 [默认: ${WEB_PORT}，填 0 可动态分配]: " "$WEB_PORT"
+        if ! validate_port_allow_zero "$WEB_PORT"; then
+          printf '错误: 无效的 Web 端口: %s\n' "$WEB_PORT" >&2
+          exit 1
+        fi
+      fi
     fi
   fi
 
@@ -292,8 +352,18 @@ install_binary() {
       fi
       _tar_file="${TMP_DIR}/${_asset}"
       printf '  [+] 正在下载 %s ...\n' "$_url"
-      if ! download_file "$_url" "$_tar_file"; then
-        printf '错误: 下载 %s 失败，请检查网络连接，或使用 --bin / --tar 进行本地安装。\n' "$_asset" >&2
+      _dl_ok=0
+      if download_file "$_url" "$_tar_file"; then
+        _dl_ok=1
+      elif [ -z "$DOWNLOAD_URL" ]; then
+        _mirror_url="https://ghproxy.net/${_url}"
+        printf '  [!] 直连下载失败，尝试镜像源: %s ...\n' "$_mirror_url"
+        if download_file "$_mirror_url" "$_tar_file"; then
+          _dl_ok=1
+        fi
+      fi
+      if [ "$_dl_ok" != "1" ]; then
+        printf '错误: 下载 %s 失败，请检查网络连接（或确认目标 Release 已包含 FreeBSD 包），也可使用 --bin / --tar 进行本地安装。\n' "$_asset" >&2
         exit 1
       fi
     fi
@@ -333,6 +403,7 @@ install_binary() {
 seed_configs() {
   # 默认使用内嵌 sing-box 单核模式，最省内存和进程数
   printf 'sing-box' > "${WORK_DIR}/panel_mode"
+  printf '%s' "${DYNAMIC_LOOPBACK:-0}" > "${WORK_DIR}/dynamic_loopback"
 
   # 探测公网 IPv4/IPv6 网络栈并落盘 network_mode（与 Linux install.sh 保持一致）
   if command -v curl >/dev/null 2>&1; then
@@ -362,6 +433,7 @@ seed_configs() {
 WORK_DIR="${WORK_DIR}"
 WEB_PORT="${WEB_PORT}"
 GATEWAY_PORT="${GATEWAY_PORT}"
+SOUT_RESTRICTED_PORTS="${DYNAMIC_LOOPBACK:-0}"
 SOUT_QUICK_TUNNEL="${QUICK_TUNNEL}"
 SOUT_MEM_LIMIT_MB="${MEM_LIMIT_MB}"
 REPO="${REPO}"
@@ -384,6 +456,8 @@ EOF
   if [ -f "${WORK_DIR}/basepath" ]; then
     _bp=$(tr -d ' /\r\n' < "${WORK_DIR}/basepath" 2>/dev/null || true)
   fi
+  _gw_node_port=2082
+  [ "${DYNAMIC_LOOPBACK:-0}" = "1" ] && _gw_node_port=0
   if [ -n "$TUNNEL_DOMAIN" ] && [ -n "$TUNNEL_TOKEN" ]; then
     cat > "${WORK_DIR}/gateway_meta.json" <<EOF
 {
@@ -395,6 +469,8 @@ EOF
   "tunnel_engine": "sing-box",
   "sout_port": ${WEB_PORT},
   "sout_path": "${_bp}",
+  "node_port": ${_gw_node_port},
+  "ws_path": "wsargo",
   "protocol": "quic"
 }
 EOF
@@ -411,6 +487,8 @@ EOF
   "tunnel_engine": "sing-box",
   "sout_port": ${WEB_PORT},
   "sout_path": "${_bp}",
+  "node_port": ${_gw_node_port},
+  "ws_path": "wsargo",
   "protocol": "quic"
 }
 EOF
@@ -545,6 +623,7 @@ save_env() {
 WORK_DIR="${WORK_DIR}"
 WEB_PORT="${WEB_PORT}"
 GATEWAY_PORT="${GATEWAY_PORT}"
+SOUT_RESTRICTED_PORTS="${SOUT_RESTRICTED_PORTS:-0}"
 SOUT_QUICK_TUNNEL="${SOUT_QUICK_TUNNEL:-0}"
 SOUT_MEM_LIMIT_MB="${SOUT_MEM_LIMIT_MB:-}"
 REPO="${REPO}"
@@ -583,10 +662,10 @@ cmd_start() {
   fi
 
   if [ -n "${SOUT_MEM_LIMIT_MB:-}" ]; then
-    nohup env SOUT_DIR="$WORK_DIR" SOUT_NON_ROOT=1 SOUT_MEM_LIMIT_MB="$SOUT_MEM_LIMIT_MB" \
+    nohup env SOUT_DIR="$WORK_DIR" SOUT_NON_ROOT=1 SOUT_RESTRICTED_PORTS="${SOUT_RESTRICTED_PORTS:-0}" SOUT_MEM_LIMIT_MB="$SOUT_MEM_LIMIT_MB" \
       "$BIN" "$@" >> "$LOG_FILE" 2>&1 < /dev/null &
   else
-    nohup env SOUT_DIR="$WORK_DIR" SOUT_NON_ROOT=1 \
+    nohup env SOUT_DIR="$WORK_DIR" SOUT_NON_ROOT=1 SOUT_RESTRICTED_PORTS="${SOUT_RESTRICTED_PORTS:-0}" \
       "$BIN" "$@" >> "$LOG_FILE" 2>&1 < /dev/null &
   fi
   _new_pid=$!

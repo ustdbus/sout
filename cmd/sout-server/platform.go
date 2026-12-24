@@ -60,15 +60,39 @@ func isNonRootMode() bool {
 	return isTruthyEnv("SOUT_NON_ROOT")
 }
 
-// isRestrictedPortEnv 判断是否启用动态回环端口与权限拒绝自动回退（FreeBSD / 非 root 模式默认启用）
+func parseBoolFlag(val string) (bool, bool) {
+	switch strings.TrimSpace(strings.ToLower(val)) {
+	case "1", "true", "yes", "on", "y":
+		return true, true
+	case "0", "false", "no", "off", "n":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// isRestrictedPortEnv 判断是否启用动态回环端口与权限拒绝自动回退
+// 优先级：1) 显式环境变量 SOUT_RESTRICTED_PORTS；2) workDir/dynamic_loopback 持久化开关；3) FreeBSD/非 root 默认启用
 func isRestrictedPortEnv() bool {
+	if raw, ok := os.LookupEnv("SOUT_RESTRICTED_PORTS"); ok && strings.TrimSpace(raw) != "" {
+		if b, valid := parseBoolFlag(raw); valid {
+			return b
+		}
+	}
+	if wd := getWorkDir(); wd != "" {
+		if data, err := os.ReadFile(filepath.Join(wd, "dynamic_loopback")); err == nil {
+			if b, valid := parseBoolFlag(string(data)); valid {
+				return b
+			}
+		}
+	}
 	if currentGOOS() == "freebsd" {
 		return true
 	}
 	if isNonRootMode() {
 		return true
 	}
-	return isTruthyEnv("SOUT_RESTRICTED_PORTS")
+	return false
 }
 
 // defaultWorkDirFor 根据平台、非 root 标志、环境变量与用户家目录计算默认工作目录
