@@ -513,3 +513,80 @@ func TestArgoZeroListenPortLinkGenerationAndGatewayWsPathTrim(t *testing.T) {
 		t.Fatalf("unexpected argo link: %s", links[0])
 	}
 }
+
+func TestToolSingboxApplyTuicOnlyPreservesCloudflaredAndZeroPortArgo(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "singbox_config.json")
+	initCfg := map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"type":            "cloudflared",
+				"tag":             "cf-tunnel-in",
+				"protocol":        "http2",
+				"edge_ip_version": 4,
+				"token":           "dummy-token",
+			},
+			map[string]any{
+				"type":        "vless",
+				"tag":         "vless-argo-keep",
+				"listen":      "127.0.0.1",
+				"listen_port": 0,
+			},
+			map[string]any{
+				"type":        "tuic",
+				"tag":         "tuic-keep",
+				"listen":      "::",
+				"listen_port": 16555,
+				"users":       []any{map[string]any{"name": "admin", "uuid": "u-1", "password": "p-1"}},
+			},
+		},
+	}
+	blob, _ := json.MarshalIndent(initCfg, "", "  ")
+	if err := os.WriteFile(cfgPath, blob, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("SB_CONF", cfgPath)
+	t.Setenv("WORK_DIR", tmpDir)
+	t.Setenv("CERT_DOM", "example.com")
+	t.Setenv("CERT_FILE", "/tmp/a.crt")
+	t.Setenv("KEY_FILE", "/tmp/a.key")
+	t.Setenv("TUIC_PORT", "")
+	t.Setenv("HY2_PORT", "")
+	t.Setenv("NODE_SERVER", "1.2.3.4")
+	t.Setenv("IS_INSECURE", "true")
+	t.Setenv("CONGESTION_CTRL", "bbr")
+
+	toolSingboxApplyTuicHy2(nil)
+
+	afterBlob, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterCfg struct {
+		Inbounds []map[string]any `json:"inbounds"`
+	}
+	if err := json.Unmarshal(afterBlob, &afterCfg); err != nil {
+		t.Fatal(err)
+	}
+	var hasCF, hasArgo, hasTuic, hasHy2 bool
+	for _, ib := range afterCfg.Inbounds {
+		switch ib["tag"] {
+		case "cf-tunnel-in":
+			hasCF = true
+		case "vless-argo-keep":
+			hasArgo = true
+		case "tuic-keep":
+			hasTuic = true
+		}
+		if ib["type"] == "hysteria2" {
+			hasHy2 = true
+		}
+	}
+	if !hasCF || !hasArgo || !hasTuic {
+		t.Fatalf("expected cf-tunnel-in, vless-argo-keep, and tuic-keep to be preserved, got: %s", string(afterBlob))
+	}
+	if hasHy2 {
+		t.Fatalf("should not synthesize zero-port hysteria2 when HY2_PORT is unset, got: %s", string(afterBlob))
+	}
+}

@@ -1473,59 +1473,70 @@ func toolSingboxApplyTuicHy2(args []string) {
 		t, _ := ib["type"].(string)
 		lp, _ := ib["listen_port"].(float64)
 		tg, _ := ib["tag"].(string)
-		if t == "tuic" || t == "hysteria2" || int(lp) == tuicP || int(lp) == hy2P ||
-			strings.HasPrefix(tg, "tuic-") || strings.HasPrefix(tg, "hysteria2-") || tg == "tuic-in" || tg == "hy2-in" {
+		// 严禁误删内嵌 Cloudflare 隧道入站（无 listen_port 字段，lp==0）
+		if t == "cloudflared" || tg == "cf-tunnel-in" || strings.HasPrefix(tg, "cf-tunnel") {
+			cleaned = append(cleaned, ib)
+			continue
+		}
+		isOldTuic := t == "tuic" || strings.HasPrefix(tg, "tuic-") || tg == "tuic-in"
+		isOldHy2 := t == "hysteria2" || strings.HasPrefix(tg, "hysteria2-") || tg == "hy2-in"
+		portConflict := (tuicP > 0 && int(lp) == tuicP) || (hy2P > 0 && int(lp) == hy2P)
+		if (tuicP > 0 && isOldTuic) || (hy2P > 0 && isOldHy2) || portConflict {
 			continue
 		}
 		cleaned = append(cleaned, ib)
 	}
 
-	tuicInbound := map[string]any{
-		"type":        "tuic",
-		"tag":         tuicTag,
-		"listen":      "::",
-		"listen_port": tuicP,
-		"users": []any{
-			map[string]any{
-				"name":     "admin",
-				"uuid":     tuicUUID,
-				"password": tuicPass,
+	if tuicP > 0 {
+		tuicInbound := map[string]any{
+			"type":        "tuic",
+			"tag":         tuicTag,
+			"listen":      "::",
+			"listen_port": tuicP,
+			"users": []any{
+				map[string]any{
+					"name":     "admin",
+					"uuid":     tuicUUID,
+					"password": tuicPass,
+				},
 			},
-		},
-		"congestion_control": cc,
-		"tls": map[string]any{
-			"enabled":          true,
-			"server_name":      certDom,
-			"alpn":             []string{"h3"},
-			"certificate_path": certFile,
-			"key_path":         keyFile,
-		},
+			"congestion_control": cc,
+			"tls": map[string]any{
+				"enabled":          true,
+				"server_name":      certDom,
+				"alpn":             []string{"h3"},
+				"certificate_path": certFile,
+				"key_path":         keyFile,
+			},
+		}
+		if tuicZeroRTT != nil {
+			tuicInbound["zero_rtt_handshake"] = *tuicZeroRTT
+		}
+		cleaned = append(cleaned, tuicInbound)
 	}
-	if tuicZeroRTT != nil {
-		tuicInbound["zero_rtt_handshake"] = *tuicZeroRTT
-	}
-	cleaned = append(cleaned, tuicInbound)
 
-	cleaned = append(cleaned, map[string]any{
-		"type":                    "hysteria2",
-		"tag":                     hy2Tag,
-		"listen":                  "::",
-		"listen_port":             hy2P,
-		"ignore_client_bandwidth": true,
-		"users": []any{
-			map[string]any{
-				"name":     "admin",
-				"password": hy2Pass,
+	if hy2P > 0 {
+		cleaned = append(cleaned, map[string]any{
+			"type":                    "hysteria2",
+			"tag":                     hy2Tag,
+			"listen":                  "::",
+			"listen_port":             hy2P,
+			"ignore_client_bandwidth": true,
+			"users": []any{
+				map[string]any{
+					"name":     "admin",
+					"password": hy2Pass,
+				},
 			},
-		},
-		"tls": map[string]any{
-			"enabled":          true,
-			"server_name":      certDom,
-			"alpn":             []string{"h3"},
-			"certificate_path": certFile,
-			"key_path":         keyFile,
-		},
-	})
+			"tls": map[string]any{
+				"enabled":          true,
+				"server_name":      certDom,
+				"alpn":             []string{"h3"},
+				"certificate_path": certFile,
+				"key_path":         keyFile,
+			},
+		})
+	}
 
 	conf["inbounds"] = cleaned
 	if out, err := json.MarshalIndent(conf, "", "  "); err == nil {
@@ -1601,33 +1612,37 @@ func toolSingboxApplyTuicHy2(args []string) {
 		baseDirectHosts = []string{h}
 	}
 
-	tuicList := make([]any, 0, len(baseDirectHosts))
-	for _, h := range baseDirectHosts {
-		tuicList = append(tuicList, map[string]any{
-			"server":      h,
-			"server_port": tuicP,
-			"tls": map[string]any{
-				"enabled":     true,
-				"insecure":    isInsecure,
-				"server_name": certDom,
-			},
-		})
+	if tuicP > 0 {
+		tuicList := make([]any, 0, len(baseDirectHosts))
+		for _, h := range baseDirectHosts {
+			tuicList = append(tuicList, map[string]any{
+				"server":      h,
+				"server_port": tuicP,
+				"tls": map[string]any{
+					"enabled":     true,
+					"insecure":    isInsecure,
+					"server_name": certDom,
+				},
+			})
+		}
+		addrsData[tuicTag] = tuicList
 	}
-	addrsData[tuicTag] = tuicList
 
-	hy2List := make([]any, 0, len(baseDirectHosts))
-	for _, h := range baseDirectHosts {
-		hy2List = append(hy2List, map[string]any{
-			"server":      h,
-			"server_port": hy2P,
-			"tls": map[string]any{
-				"enabled":     true,
-				"insecure":    isInsecure,
-				"server_name": certDom,
-			},
-		})
+	if hy2P > 0 {
+		hy2List := make([]any, 0, len(baseDirectHosts))
+		for _, h := range baseDirectHosts {
+			hy2List = append(hy2List, map[string]any{
+				"server":      h,
+				"server_port": hy2P,
+				"tls": map[string]any{
+					"enabled":     true,
+					"insecure":    isInsecure,
+					"server_name": certDom,
+				},
+			})
+		}
+		addrsData[hy2Tag] = hy2List
 	}
-	addrsData[hy2Tag] = hy2List
 
 	_ = os.MkdirAll(filepath.Dir(addrsPath), 0755)
 	if out, err := json.MarshalIndent(addrsData, "", "  "); err == nil {
