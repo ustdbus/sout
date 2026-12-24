@@ -1940,12 +1940,15 @@ function renderNodes(){
     const branches = n.branches || [];
     const canDelete = !!(n.deletable || n.is_cdn_tls);
     const extraBranchCount = branches.filter(b => !b.is_base).length;
+    const portLabel = n.port > 0
+      ? ('默认端口 :' + n.port)
+      : (n.display_port > 0 ? ('动态回环 :' + n.display_port) : '动态端口');
     return '<div class="node-card">'
       + '<div class="node-header">'
       +   '<div class="node-title">'
       +     '<span class="proto-tag ' + esc(n.protocol) + '">' + esc(n.protocol) + '</span>'
       +     '<h3>' + esc(n.name) + '</h3>'
-      +     '<span class="base-port">默认端口 :' + n.port + '</span>'
+      +     '<span class="base-port">' + portLabel + '</span>'
       +   '</div>'
       +   '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end">'
       +     '<button class="primary" data-add-node="' + n.base_id + '" data-node-name="' + esc(n.name) + '" style="box-shadow:0 2px 6px var(--accent-glow)">'
@@ -1966,12 +1969,14 @@ function renderNodes(){
             const isEn = b.enabled !== false;
             const hasLink = isEn && b.links && b.links.length;
             const firstLink = hasLink ? b.links[0] : '';
+            const bDispPort = b.port > 0 ? b.port : (b.display_port || 0);
+            const bPortText = bDispPort > 0 ? (':' + bDispPort) : '动态';
             return '<div class="branch-row' + (isEn ? '' : ' disabled') + '">'
               + '<div class="branch-info">'
               +   '<span class="dot ' + (isEn ? 'up' : '') + '" title="' + (isEn ? '已就绪' : '已停用') + '"></span>'
               +   '<span class="branch-name">' + esc(b.bound_label) + '</span>'
               +   '<span class="branch-tag">' + esc(b.tag) + '</span>'
-              +   '<span class="branch-port">:' + b.port + '</span>'
+              +   '<span class="branch-port">' + bPortText + '</span>'
               + '</div>'
               + '<div class="branch-acts">'
               +   '<label class="toggle-switch" title="' + (isEn ? '已启用 - 点击停用此节点链接生成' : '已停用 - 点击启用此节点链接生成') + '">'

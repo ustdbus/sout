@@ -44,28 +44,30 @@ type Exit struct {
 
 // NodeBranch 是某个节点下的一个分流分支（如直连分支、日本家宽分支等）
 type NodeBranch struct {
-	ID         int      `json:"id"`
-	Tag        string   `json:"tag"`
-	Remark     string   `json:"remark"`
-	Protocol   string   `json:"protocol"`
-	Port       int      `json:"port"`
-	BoundTo    string   `json:"bound_to"`
-	BoundLabel string   `json:"bound_label"`
-	IsBase     bool     `json:"is_base"`
-	Enabled    bool     `json:"enabled"`
-	Links      []string `json:"links"`
+	ID          int      `json:"id"`
+	Tag         string   `json:"tag"`
+	Remark      string   `json:"remark"`
+	Protocol    string   `json:"protocol"`
+	Port        int      `json:"port"`
+	DisplayPort int      `json:"display_port,omitempty"`
+	BoundTo     string   `json:"bound_to"`
+	BoundLabel  string   `json:"bound_label"`
+	IsBase      bool     `json:"is_base"`
+	Enabled     bool     `json:"enabled"`
+	Links       []string `json:"links"`
 }
 
 // GroupedNode 是以 s-ui 原生节点为主体的卡片数据结构
 type GroupedNode struct {
-	BaseID    int          `json:"base_id"`
-	Name      string       `json:"name"`
-	Protocol  string       `json:"protocol"`
-	Port      int          `json:"port"`
-	IsCdnTLS  bool         `json:"is_cdn_tls"`
-	Deletable bool         `json:"deletable"`
-	Enabled   bool         `json:"enabled"`
-	Branches  []NodeBranch `json:"branches"`
+	BaseID      int          `json:"base_id"`
+	Name        string       `json:"name"`
+	Protocol    string       `json:"protocol"`
+	Port        int          `json:"port"`
+	DisplayPort int          `json:"display_port,omitempty"`
+	IsCdnTLS    bool         `json:"is_cdn_tls"`
+	Deletable   bool         `json:"deletable"`
+	Enabled     bool         `json:"enabled"`
+	Branches    []NodeBranch `json:"branches"`
 }
 
 // ExitsView 是主界面需要的全部数据。
@@ -340,14 +342,23 @@ func (m *Manager) ExitsOf() ExitsView {
 		}
 		baseTag := getBaseTag(ib.Tag)
 		if _, exists := baseNodeMap[baseTag]; !exists {
+			dispPort := ib.Port
+			if dispPort <= 0 {
+				if eng := getEmbeddedEngine(); eng != nil {
+					if bp := eng.GetBoundPort(baseTag); bp > 0 {
+						dispPort = bp
+					}
+				}
+			}
 			node := &GroupedNode{
-				BaseID:    ib.ID,
-				Name:      baseTag,
-				Protocol:  strings.ToUpper(ib.Protocol),
-				Port:      ib.Port,
-				IsCdnTLS:  ib.IsCdnTLS,
-				Deletable: ib.IsCdnTLS,
-				Branches:  make([]NodeBranch, 0),
+				BaseID:      ib.ID,
+				Name:        baseTag,
+				Protocol:    strings.ToUpper(ib.Protocol),
+				Port:        ib.Port,
+				DisplayPort: dispPort,
+				IsCdnTLS:    ib.IsCdnTLS,
+				Deletable:   ib.IsCdnTLS,
+				Branches:    make([]NodeBranch, 0),
 			}
 			baseNodeMap[baseTag] = node
 			baseOrder = append(baseOrder, baseTag)
@@ -421,17 +432,26 @@ func (m *Manager) ExitsOf() ExitsView {
 		if links == nil {
 			links = []string{}
 		}
+		dispPort := ib.Port
+		if dispPort <= 0 {
+			if eng := getEmbeddedEngine(); eng != nil {
+				if bp := eng.GetBoundPort(getBaseTag(ib.Tag)); bp > 0 {
+					dispPort = bp
+				}
+			}
+		}
 		branch := NodeBranch{
-			ID:         targetID,
-			Tag:        ib.Tag,
-			Remark:     ib.Remark,
-			Protocol:   strings.ToUpper(ib.Protocol),
-			Port:       ib.Port,
-			BoundTo:    ib.BoundTo,
-			BoundLabel: boundLabel,
-			IsBase:     isBase,
-			Enabled:    enabled,
-			Links:      links,
+			ID:          targetID,
+			Tag:         ib.Tag,
+			Remark:      ib.Remark,
+			Protocol:    strings.ToUpper(ib.Protocol),
+			Port:        ib.Port,
+			DisplayPort: dispPort,
+			BoundTo:     ib.BoundTo,
+			BoundLabel:  boundLabel,
+			IsBase:      isBase,
+			Enabled:     enabled,
+			Links:       links,
 		}
 
 		targetBaseName := getBaseTag(ib.Tag)

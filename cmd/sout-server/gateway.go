@@ -695,7 +695,15 @@ func GetGatewayStatus(workDir string) map[string]any {
 			if meta.TunnelEngine != "" {
 				st["tunnel_engine"] = meta.TunnelEngine
 			}
-			st["sout_port"] = meta.SoutPort
+			resolvedSoutPort := meta.SoutPort
+			if resolvedSoutPort <= 0 || getWebSettings().Port == 0 {
+				if wp := getActualWebPort(); wp > 0 {
+					resolvedSoutPort = wp
+				} else if fp := readPortFile(workDir, "web.port"); fp > 0 {
+					resolvedSoutPort = fp
+				}
+			}
+			st["sout_port"] = resolvedSoutPort
 			st["sout_path"] = meta.SoutPath
 			st["sui_port"] = meta.SuiPort
 			st["sui_path"] = meta.SuiPath
@@ -703,7 +711,15 @@ func GetGatewayStatus(workDir string) map[string]any {
 			st["sub_port"] = meta.SubPort
 			st["sub_path"] = meta.SubPath
 			st["ws_path"] = meta.WsPath
-			st["node_port"] = meta.NodePort
+			resolvedNodePort := meta.NodePort
+			if resolvedNodePort <= 0 && strings.TrimSpace(meta.WsPath) != "" {
+				if eng := getEmbeddedEngine(); eng != nil {
+					if dp := eng.BoundPortForWSPath(meta.WsPath); dp > 0 {
+						resolvedNodePort = dp
+					}
+				}
+			}
+			st["node_port"] = resolvedNodePort
 			if meta.Protocol != "" {
 				st["protocol"] = meta.Protocol
 			}
